@@ -16,10 +16,12 @@ import {
   RefreshCw,
   WifiOff,
   ShieldCheck,
+  Plus,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { BROADCASTERS, type Broadcaster } from './broadcasters';
-import { APP_BASE_PATH } from '../basePath';
+import { DEFAULT_BROADCASTERS, type Broadcaster } from './broadcasters';
 
 type NodeType = 'MAIN' | 'BACKUP';
 type PlayerStatus = 'idle' | 'loading' | 'playing' | 'error' | 'stalled' | 'reconnecting';
@@ -50,12 +52,10 @@ function getInitialBuffer(): number {
 }
 
 function getProxyStreamUrl(broadcasterId: string, node: NodeType): string {
-  return `${APP_BASE_PATH}/api/stream/${encodeURIComponent(broadcasterId)}/${node.toLowerCase()}/playlist.m3u8`;
+  return `/api/stream/${encodeURIComponent(broadcasterId)}/${node.toLowerCase()}/playlist.m3u8`;
 }
 
 function clampLiveSyncCount(bufferSeconds: number): number {
-  // Wowza live playlists typically keep ~6 segments (~5s each).
-  // Keep sync target between 1 and 4 segments so we never seek past playlist start.
   return Math.min(Math.max(Math.round(bufferSeconds / 5), 1), 4);
 }
 
@@ -66,7 +66,10 @@ export default function App() {
   const reconnectTimerRef = useRef<number | null>(null);
   const statusClearTimerRef = useRef<number | null>(null);
 
-  const [currentBroadcaster, setCurrentBroadcaster] = useState<Broadcaster>(BROADCASTERS[0]);
+  const [broadcasters, setBroadcasters] = useState<Broadcaster[]>(DEFAULT_BROADCASTERS);
+  const [currentBroadcaster, setCurrentBroadcaster] = useState<Broadcaster | null>(
+    DEFAULT_BROADCASTERS[0] ?? null
+  );
   const [isPlaying, setIsPlaying] = useState(false);
   const [activeNode, setActiveNode] = useState<NodeType>('MAIN');
   const [bufferLevel, setBufferLevel] = useState(0);
@@ -83,6 +86,16 @@ export default function App() {
     new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   );
 
+  // Add/Remove Broadcaster UI State
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newMainUrl, setNewMainUrl] = useState('');
+  const [newBackupUrl, setNewBackupUrl] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [broadcasterToDelete, setBroadcasterToDelete] = useState<Broadcaster | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
 
@@ -91,9 +104,6 @@ export default function App() {
 
   const currentBroadcasterRef = useRef(currentBroadcaster);
   currentBroadcasterRef.current = currentBroadcaster;
-
-  const activeNodeRef = useRef(activeNode);
-  activeNodeRef.current = activeNode;
 
   const clearTimers = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -135,9 +145,7 @@ export default function App() {
   const fetchBroadcasterStatus = useCallback(async (force = false) => {
     setIsRefreshingStatus(true);
     try {
-      const res = await fetch(
-        force ? `${APP_BASE_PATH}/api/status?refresh=1` : `${APP_BASE_PATH}/api/status`,
-        {
+      const res = await fetch(force ? '/api/status?refresh=1' : '/api/status', {
         cache: 'no-store',
       });
       if (res.ok) {
@@ -212,8 +220,6 @@ export default function App() {
           return;
         }
 
-        // If user was actively listening and the stream dropped mid-broadcast,
-        // keep trying to reconnect smoothly instead of leaving them in silence.
         if (shouldPlay && hasPlayedInSession && reconnectAttempt < 12) {
           const nextAttempt = reconnectAttempt + 1;
           const retryDelay = Math.min(2000 + nextAttempt * 1000, 8000);
@@ -229,7 +235,6 @@ export default function App() {
           return;
         }
 
-        // Hard offline state: ensure audio is completely stopped and cleared
         teardownPlayer();
         setIsPlaying(false);
         setStatus('error');
@@ -252,10 +257,8 @@ export default function App() {
           maxBufferHole: 2.0,
           nudgeOffset: 0.25,
           nudgeMaxRetry: 15,
-          // Fast failure on initial manifest lookup so offline broadcasters fail quickly
           manifestLoadingMaxRetry: 2,
           manifestLoadingRetryDelay: 500,
-          // Higher tolerance for segment/level hiccups during active playback
           levelLoadingMaxRetry: 6,
           levelLoadingRetryDelay: 1000,
           fragLoadingMaxRetry: 8,
@@ -282,7 +285,9 @@ export default function App() {
                 if (sessionId !== playSessionIdRef.current) return;
                 setIsPlaying(false);
                 setStatus('idle');
-                setErrorMessage('Tarayıcı otomatik oynatmayı engelledi. Başlatmak için Play butonuna basın.');
+                setErrorMessage(
+                  'Tarayıcı otomatik oynatmayı engelledi. Başlatmak için Play butonuna basın.'
+                );
               });
           } else {
             setStatus('idle');
@@ -305,7 +310,6 @@ export default function App() {
           const httpCode = data.response?.code;
           const isHttpNotFound = httpCode === 404 || httpCode === 410;
 
-          // Fail immediately on 404/410 manifest errors instead of waiting for retries
           if (
             !data.fatal &&
             isHttpNotFound &&
@@ -383,17 +387,40 @@ export default function App() {
     [fetchBroadcasterStatus, isMuted, teardownPlayer, volume]
   );
 
-  // Initial mount: preload default broadcaster stream without auto-playing
+  // Load persisted broadcasters from backend on mount
   useEffect(() => {
-    loadStream(BROADCASTERS[0], 'MAIN', false);
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/broadcasters', { cache: 'no-store' });
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          if (Array.isArray(data?.broadcasters)) {
+            setBroadcasters(data.broadcasters);
+            const first = data.broadcasters[0] ?? null;
+            setCurrentBroadcaster(first);
+            if (first) {
+              loadStream(first, 'MAIN', false);
+            }
+            return;
+          }
+        }
+      } catch {
+        // Fallback to default list
+      }
+      if (!cancelled && DEFAULT_BROADCASTERS[0]) {
+        loadStream(DEFAULT_BROADCASTERS[0], 'MAIN', false);
+      }
+    })();
+
     return () => {
+      cancelled = true;
       playSessionIdRef.current += 1;
       teardownPlayer();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Dynamically update HLS buffer settings & persist default when slider/preset changes
   useEffect(() => {
     try {
       localStorage.setItem(BUFFER_STORAGE_KEY, String(targetBuffer));
@@ -408,7 +435,6 @@ export default function App() {
     }
   }, [targetBuffer]);
 
-  // Attach audio element listeners for buffer & playback status tracking
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -461,8 +487,7 @@ export default function App() {
   }, []);
 
   const switchBroadcaster = (broadcaster: Broadcaster) => {
-    const isSame = currentBroadcaster.id === broadcaster.id;
-    // Allow re-clicking the same broadcaster if it is errored/idle so user can retry with 1 click
+    const isSame = currentBroadcaster?.id === broadcaster.id;
     if (isSame && (status === 'playing' || status === 'loading')) {
       return;
     }
@@ -474,21 +499,20 @@ export default function App() {
   };
 
   const switchNodeManually = (node: NodeType) => {
+    if (!currentBroadcaster) return;
     if (activeNode === node && status !== 'error') return;
 
     const shouldPlay = isPlaying || status === 'reconnecting' || status === 'error';
     loadStream(currentBroadcaster, node, shouldPlay);
     setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
     statusClearTimerRef.current = window.setTimeout(() => {
-      setErrorMessage((prev) =>
-        prev?.startsWith('Manuel geçiş:') ? null : prev
-      );
+      setErrorMessage((prev) => (prev?.startsWith('Manuel geçiş:') ? null : prev));
     }, 3000);
   };
 
   const togglePlay = () => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio || !currentBroadcaster) return;
 
     if (isPlaying || status === 'loading' || status === 'reconnecting') {
       playSessionIdRef.current += 1;
@@ -499,7 +523,6 @@ export default function App() {
       return;
     }
 
-    // If HLS is torn down or previously errored (offline), reconnect cleanly
     if (!hlsRef.current || status === 'error') {
       setErrorMessage(null);
       loadStream(currentBroadcaster, activeNode, true);
@@ -520,6 +543,103 @@ export default function App() {
       });
   };
 
+  const handleAddBroadcaster = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+
+    const trimmedName = newName.trim();
+    const trimmedMain = newMainUrl.trim();
+    const trimmedBackup = newBackupUrl.trim();
+
+    if (!trimmedName) {
+      setFormError('Yayıncı adı gereklidir.');
+      return;
+    }
+
+    if (!trimmedMain) {
+      setFormError('Primary (Ana) stream linki gereklidir.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await fetch('/api/broadcasters', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmedName,
+          mainUrl: trimmedMain,
+          backupUrl: trimmedBackup,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setFormError(data?.error || 'Yayıncı eklenemedi.');
+        return;
+      }
+
+      if (Array.isArray(data?.broadcasters)) {
+        setBroadcasters(data.broadcasters);
+      }
+
+      const added: Broadcaster | undefined = data?.broadcaster;
+      setNewName('');
+      setNewMainUrl('');
+      setNewBackupUrl('');
+      setIsAddModalOpen(false);
+      fetchBroadcasterStatus(true);
+
+      if (added) {
+        setCurrentBroadcaster(added);
+        setErrorMessage(null);
+        loadStream(added, 'MAIN', isPlayingRef.current);
+      }
+    } catch {
+      setFormError('Sunucu ile bağlantı kurulamadı.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleDeleteBroadcaster = async (id: string) => {
+    setDeletingId(id);
+    try {
+      const res = await fetch(`/api/broadcasters/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok || !Array.isArray(data?.broadcasters)) {
+        return;
+      }
+
+      const updated: Broadcaster[] = data.broadcasters;
+      setBroadcasters(updated);
+      setBroadcasterToDelete(null);
+
+      if (currentBroadcasterRef.current?.id === id) {
+        const wasPlaying = isPlayingRef.current;
+        playSessionIdRef.current += 1;
+        teardownPlayer();
+        setIsPlaying(false);
+        setStatus('idle');
+        setErrorMessage(null);
+
+        const nextBroadcaster = updated[0] ?? null;
+        setCurrentBroadcaster(nextBroadcaster);
+        if (nextBroadcaster) {
+          loadStream(nextBroadcaster, 'MAIN', wasPlaying);
+        }
+      }
+
+      fetchBroadcasterStatus(true);
+    } catch {
+      // Ignore network errors
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const formatTime = (seconds: number) => {
     const h = Math.floor(seconds / 3600);
     const m = Math.floor((seconds % 3600) / 60);
@@ -527,8 +647,10 @@ export default function App() {
     return `${h > 0 ? h + ':' : ''}${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  const currentHealth = broadcasterStatus[currentBroadcaster.id];
-  const sameBackupUrl = currentBroadcaster.streams.MAIN === currentBroadcaster.streams.BACKUP;
+  const currentHealth = currentBroadcaster ? broadcasterStatus[currentBroadcaster.id] : undefined;
+  const sameBackupUrl = currentBroadcaster
+    ? currentBroadcaster.streams.MAIN === currentBroadcaster.streams.BACKUP
+    : false;
 
   return (
     <div className="min-h-screen lg:h-screen bg-slate-950 text-slate-200 font-sans flex flex-col lg:overflow-hidden selection:bg-red-500/30">
@@ -584,73 +706,126 @@ export default function App() {
       </header>
 
       <main className="flex-1 flex flex-col lg:flex-row gap-6 p-6 lg:overflow-hidden">
-        {/* Left Side: Broadcaster Selection */}
-        <div className="w-full lg:w-64 flex flex-col gap-4 lg:overflow-y-auto pr-1 pb-2 shrink-0">
-          <div className="flex items-center justify-between px-2">
+        {/* Left Side: Broadcaster Selection & Management */}
+        <div className="w-full lg:w-72 flex flex-col gap-4 lg:overflow-y-auto pr-1 pb-2 shrink-0">
+          <div className="flex items-center justify-between px-1">
             <h3 className="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em] flex items-center gap-2">
               <Users className="w-3 h-3" />
-              Yayıncılar
+              Yayıncılar ({broadcasters.length})
             </h3>
-            <button
-              onClick={() => fetchBroadcasterStatus(true)}
-              disabled={isRefreshingStatus}
-              title="Yayın durumlarını yenile"
-              className="text-slate-500 hover:text-slate-300 transition-colors p-1 rounded-md hover:bg-slate-800/60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingStatus ? 'animate-spin' : ''}`} />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => {
+                  setFormError(null);
+                  setIsAddModalOpen(true);
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-[10px] font-bold uppercase tracking-wider transition-colors shadow-sm shadow-red-600/20"
+                title="Yeni Yayıncı Ekle"
+              >
+                <Plus className="w-3 h-3" />
+                Ekle
+              </button>
+              <button
+                onClick={() => fetchBroadcasterStatus(true)}
+                disabled={isRefreshingStatus}
+                title="Yayın durumlarını yenile"
+                className="text-slate-500 hover:text-slate-300 transition-colors p-1.5 rounded-lg hover:bg-slate-800/60 border border-slate-800/80"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingStatus ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
           </div>
 
-          <div className="flex lg:flex-col gap-3 overflow-x-auto lg:overflow-x-visible pb-2 lg:pb-0">
-            {BROADCASTERS.map((b) => {
-              const health = broadcasterStatus[b.id];
-              const isSelected = currentBroadcaster.id === b.id;
-              const isOnline = health?.online;
+          {broadcasters.length === 0 ? (
+            <div className="p-5 rounded-xl border border-dashed border-slate-800 bg-slate-900/30 text-center">
+              <p className="text-xs text-slate-400 mb-3">Listede henüz yayıncı yok.</p>
+              <button
+                onClick={() => {
+                  setFormError(null);
+                  setIsAddModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Yayıncı Ekle
+              </button>
+            </div>
+          ) : (
+            <div className="flex lg:flex-col gap-3 overflow-x-auto lg:overflow-x-visible pb-2 lg:pb-0">
+              {broadcasters.map((b) => {
+                const health = broadcasterStatus[b.id];
+                const isSelected = currentBroadcaster?.id === b.id;
+                const isOnline = health?.online;
 
-              return (
-                <button
-                  key={b.id}
-                  onClick={() => switchBroadcaster(b)}
-                  className={`flex-shrink-0 flex items-center justify-between p-4 rounded-xl border transition-all duration-300 ${
-                    isSelected
-                      ? 'border-red-500/50 bg-red-500/10 text-white shadow-lg shadow-red-500/5'
-                      : 'border-slate-800 bg-slate-900/40 text-slate-400 hover:bg-slate-800/60'
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <div
-                      className={`w-2 h-2 rounded-full ${
-                        isSelected && status === 'playing'
-                          ? 'bg-red-500 animate-pulse'
-                          : isOnline === true
-                            ? 'bg-emerald-500'
-                            : isOnline === false
-                              ? 'bg-slate-700'
-                              : 'bg-slate-600'
-                      }`}
-                    />
-                    <div className="text-left">
-                      <span className="text-sm font-bold tracking-tight block">{b.name}</span>
-                      {health !== undefined && (
-                        <span
-                          className={`text-[9px] font-bold uppercase tracking-wider ${
-                            health.online ? 'text-emerald-400' : 'text-slate-500'
-                          }`}
-                        >
-                          {health.online ? 'Online' : 'Offline'}
+                return (
+                  <div
+                    key={b.id}
+                    onClick={() => switchBroadcaster(b)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        switchBroadcaster(b);
+                      }
+                    }}
+                    className={`group flex-shrink-0 min-w-[200px] lg:min-w-0 flex items-center justify-between p-4 rounded-xl border transition-all duration-300 cursor-pointer ${
+                      isSelected
+                        ? 'border-red-500/50 bg-red-500/10 text-white shadow-lg shadow-red-500/5'
+                        : 'border-slate-800 bg-slate-900/40 text-slate-400 hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          isSelected && status === 'playing'
+                            ? 'bg-red-500 animate-pulse'
+                            : isOnline === true
+                              ? 'bg-emerald-500'
+                              : isOnline === false
+                                ? 'bg-slate-700'
+                                : 'bg-slate-600'
+                        }`}
+                      />
+                      <div className="text-left min-w-0">
+                        <span className="text-sm font-bold tracking-tight block truncate">
+                          {b.name}
                         </span>
-                      )}
+                        {health !== undefined && (
+                          <span
+                            className={`text-[9px] font-bold uppercase tracking-wider ${
+                              health.online ? 'text-emerald-400' : 'text-slate-500'
+                            }`}
+                          >
+                            {health.online ? 'Online' : 'Offline'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      className="flex items-center gap-1 shrink-0 ml-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setBroadcasterToDelete(b)}
+                        className="p-1.5 rounded-lg text-slate-600 hover:text-rose-400 hover:bg-rose-500/10 transition-colors lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100"
+                        title={`${b.name} yayıncısını kaldır`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                      <ChevronRight
+                        className={`w-4 h-4 transition-transform ${
+                          isSelected ? 'translate-x-0 text-red-400' : '-translate-x-1 opacity-0'
+                        }`}
+                      />
                     </div>
                   </div>
-                  <ChevronRight
-                    className={`w-4 h-4 transition-transform ${
-                      isSelected ? 'translate-x-0' : '-translate-x-2 opacity-0'
-                    }`}
-                  />
-                </button>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Center: Player & Info */}
@@ -720,7 +895,7 @@ export default function App() {
 
             <div className="text-center z-10 mb-8">
               <h2 className="text-4xl font-black text-white mb-2 tracking-tight">
-                {currentBroadcaster.name}
+                {currentBroadcaster ? currentBroadcaster.name : 'Yayıncı Seçilmedi'}
               </h2>
               <p className="text-slate-500 text-xs font-bold uppercase tracking-[0.4em] mb-4">
                 MPEG 224 KBPS STEREO
@@ -763,7 +938,8 @@ export default function App() {
 
               <button
                 onClick={togglePlay}
-                className="w-24 h-24 rounded-full bg-white text-slate-950 flex items-center justify-center shadow-xl hover:scale-105 active:scale-95 transition-all"
+                disabled={!currentBroadcaster}
+                className="w-24 h-24 rounded-full bg-white text-slate-950 flex items-center justify-center shadow-xl hover:scale-105 active:scale-95 transition-all disabled:opacity-40 disabled:hover:scale-100"
                 title={isPlaying ? 'Durdur' : 'Oynat / Bağlan'}
               >
                 {status === 'loading' || status === 'reconnecting' ? (
@@ -776,8 +952,11 @@ export default function App() {
               </button>
 
               <button
-                onClick={() => loadStream(currentBroadcaster, activeNode, true)}
-                className="w-12 h-12 rounded-full flex items-center justify-center border border-slate-700 text-slate-400 hover:bg-slate-800 transition-colors"
+                onClick={() =>
+                  currentBroadcaster && loadStream(currentBroadcaster, activeNode, true)
+                }
+                disabled={!currentBroadcaster}
+                className="w-12 h-12 rounded-full flex items-center justify-center border border-slate-700 text-slate-400 hover:bg-slate-800 transition-colors disabled:opacity-40"
                 title="Akışı Yeniden Bağla"
               >
                 <RefreshCw className="w-5 h-5" />
@@ -853,7 +1032,8 @@ export default function App() {
             <div className="space-y-4">
               <button
                 onClick={() => switchNodeManually('MAIN')}
-                className={`w-full text-left p-4 rounded-xl border transition-all duration-300 group ${
+                disabled={!currentBroadcaster}
+                className={`w-full text-left p-4 rounded-xl border transition-all duration-300 group disabled:opacity-40 ${
                   activeNode === 'MAIN'
                     ? 'border-emerald-500/30 bg-emerald-500/5 shadow-lg shadow-emerald-500/5'
                     : 'border-slate-800 bg-slate-900/40 hover:bg-slate-800/40 opacity-70'
@@ -891,7 +1071,7 @@ export default function App() {
                   </div>
                 </div>
                 <p className="text-[10px] font-mono text-slate-400 break-all leading-tight mb-3 line-clamp-1">
-                  {currentBroadcaster.streams.MAIN}
+                  {currentBroadcaster ? currentBroadcaster.streams.MAIN : '—'}
                 </p>
                 <div className="flex items-center justify-between text-[10px] text-slate-600 uppercase font-bold">
                   <div className="flex items-center gap-1">
@@ -907,7 +1087,8 @@ export default function App() {
 
               <button
                 onClick={() => switchNodeManually('BACKUP')}
-                className={`w-full text-left p-4 rounded-xl border transition-all duration-300 group ${
+                disabled={!currentBroadcaster}
+                className={`w-full text-left p-4 rounded-xl border transition-all duration-300 group disabled:opacity-40 ${
                   activeNode === 'BACKUP'
                     ? 'border-amber-500/30 bg-amber-500/5 shadow-lg shadow-amber-500/5'
                     : 'border-slate-800 bg-slate-900/40 hover:bg-slate-800/40 opacity-70'
@@ -945,7 +1126,11 @@ export default function App() {
                   </div>
                 </div>
                 <p className="text-[10px] font-mono text-slate-400 break-all leading-tight mb-3 line-clamp-1">
-                  {sameBackupUrl ? 'Same as Primary' : currentBroadcaster.streams.BACKUP}
+                  {!currentBroadcaster
+                    ? '—'
+                    : sameBackupUrl
+                      ? 'Same as Primary'
+                      : currentBroadcaster.streams.BACKUP}
                 </p>
                 <div className="flex items-center justify-between text-[10px] text-slate-600 uppercase font-bold">
                   <div className="flex items-center gap-1">
@@ -1048,7 +1233,9 @@ export default function App() {
             <Monitor className="w-3 h-3" />
             Node: R7-LIVE-SRV-01
           </span>
-          <span className="hidden sm:inline">Broadcaster: {currentBroadcaster.id}</span>
+          <span className="hidden sm:inline">
+            Broadcaster: {currentBroadcaster ? currentBroadcaster.id : 'none'}
+          </span>
           <span className="hidden md:inline">Buffer: {targetBuffer}s Target</span>
         </div>
         <div className="flex items-center gap-3">
@@ -1056,6 +1243,179 @@ export default function App() {
           <span>Cloud Distributed</span>
         </div>
       </footer>
+
+      {/* Add Broadcaster Modal */}
+      <AnimatePresence>
+        {isAddModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4"
+            onClick={() => !isSubmitting && setIsAddModalOpen(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-5">
+                <div>
+                  <h3 className="text-base font-bold text-white">Yeni Yayıncı Ekle</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Primary ve Secondary HLS (.m3u8) akış linklerini girin
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setIsAddModalOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleAddBroadcaster} className="space-y-4">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                    Yayıncı Adı *
+                  </label>
+                  <input
+                    type="text"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Örn: Radyo 7 Ana Yayın"
+                    maxLength={60}
+                    required
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-red-500/60"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-emerald-400 mb-1.5">
+                    Primary (Ana) Stream Linki *
+                  </label>
+                  <input
+                    type="url"
+                    value={newMainUrl}
+                    onChange={(e) => setNewMainUrl(e.target.value)}
+                    placeholder="http://46.20.4.27:1935/rd7live/.../playlist.m3u8"
+                    required
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-emerald-500/60"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-amber-400 mb-1.5">
+                    Secondary (Yedek) Stream Linki
+                  </label>
+                  <input
+                    type="url"
+                    value={newBackupUrl}
+                    onChange={(e) => setNewBackupUrl(e.target.value)}
+                    placeholder="http://195.201.107.79:1935/.../playlist.m3u8"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-500/60"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1.5">
+                    Opsiyonel: Boş bırakılırsa Primary linki yedek olarak atanır.
+                  </p>
+                </div>
+
+                {formError && (
+                  <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs font-semibold">
+                    {formError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setIsAddModalOpen(false)}
+                    className="px-4 py-2 rounded-xl border border-slate-800 text-xs font-bold text-slate-400 hover:bg-slate-800 transition-colors"
+                  >
+                    İptal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting}
+                    className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold transition-colors disabled:opacity-50"
+                  >
+                    {isSubmitting ? 'Kaydediliyor...' : 'Yayıncıyı Ekle'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Delete Broadcaster Confirmation Modal */}
+      <AnimatePresence>
+        {broadcasterToDelete && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4"
+            onClick={() => !deletingId && setBroadcasterToDelete(null)}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-400 shrink-0">
+                    <Trash2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-white">Yayıncıyı Kaldır</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">Bu işlem geri alınamaz</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(deletingId)}
+                  onClick={() => setBroadcasterToDelete(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <p className="text-sm text-slate-300 leading-relaxed mb-6">
+                <span className="font-bold text-white">{broadcasterToDelete.name}</span> yayıncısını listeden kaldırmak istediğinize emin misiniz?
+              </p>
+
+              <div className="flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  disabled={Boolean(deletingId)}
+                  onClick={() => setBroadcasterToDelete(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-800 text-xs font-bold text-slate-400 hover:bg-slate-800 transition-colors"
+                >
+                  İptal
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(deletingId)}
+                  onClick={() => handleDeleteBroadcaster(broadcasterToDelete.id)}
+                  className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-colors disabled:opacity-50"
+                >
+                  {deletingId === broadcasterToDelete.id ? 'Kaldırılıyor...' : 'Silmeyi Onayla'}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <audio ref={audioRef} className="hidden" aria-hidden="true" />
     </div>

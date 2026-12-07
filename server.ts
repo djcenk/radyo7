@@ -1,16 +1,18 @@
 import express from 'express';
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BROADCASTERS } from './src/broadcasters.ts';
-import { APP_BASE_PATH } from './basePath.ts';
+import { DEFAULT_BROADCASTERS, type Broadcaster } from './src/broadcasters.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const STATUS_CACHE_TTL_MS = 5000;
+const DATA_DIR = path.resolve(__dirname, 'data');
+const BROADCASTERS_FILE = path.join(DATA_DIR, 'broadcasters.json');
 
 interface NodeStatus {
   main: boolean;
@@ -24,6 +26,87 @@ interface StatusCache {
 }
 
 let statusCache: StatusCache | null = null;
+let cachedBroadcasters: Broadcaster[] | null = null;
+
+async function loadBroadcasters(): Promise<Broadcaster[]> {
+  if (cachedBroadcasters) return cachedBroadcasters;
+
+  try {
+    const raw = await fs.readFile(BROADCASTERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      cachedBroadcasters = parsed;
+      return parsed;
+    }
+  } catch {
+    // File does not exist yet or is invalid; initialize with defaults
+  }
+
+  await saveBroadcasters(DEFAULT_BROADCASTERS);
+  return DEFAULT_BROADCASTERS;
+}
+
+async function saveBroadcasters(list: Broadcaster[]): Promise<void> {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.writeFile(BROADCASTERS_FILE, JSON.stringify(list, null, 2), 'utf8');
+  cachedBroadcasters = list;
+  statusCache = null;
+}
+
+function validateStreamUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host.startsWith('169.254.')
+  ) {
+    return null;
+  }
+
+  return parsed.toString();
+}
+
+function slugifyId(name: string, existing: Broadcaster[]): string {
+  const turkishMap: Record<string, string> = {
+    ç: 'c',
+    ğ: 'g',
+    ı: 'i',
+    ö: 'o',
+    ş: 's',
+    ü: 'u',
+  };
+  const base =
+    name
+      .toLowerCase()
+      .replace(/[çğıöşü]/g, (ch) => turkishMap[ch] || ch)
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'yayinci';
+
+  let candidate = base;
+  let counter = 2;
+  const existingIds = new Set(existing.map((b) => b.id));
+  while (existingIds.has(candidate)) {
+    candidate = `${base}-${counter++}`;
+  }
+  return candidate;
+}
 
 async function checkPlaylistOnline(url: string): Promise<boolean> {
   try {
@@ -46,8 +129,10 @@ async function getBroadcasterStatuses(forceRefresh = false): Promise<StatusCache
     return statusCache;
   }
 
+  const broadcasters = await loadBroadcasters();
+
   const entries = await Promise.all(
-    BROADCASTERS.map(async (broadcaster) => {
+    broadcasters.map(async (broadcaster) => {
       const mainOnline = await checkPlaylistOnline(broadcaster.streams.MAIN);
       const backupOnline =
         broadcaster.streams.BACKUP === broadcaster.streams.MAIN
@@ -83,17 +168,82 @@ function getStreamBaseUrl(playlistUrl: string): URL {
 }
 
 async function startServer() {
+  await loadBroadcasters();
   const app = express();
+  app.use(express.json());
 
-  // Traefik keeps the /radyo7 prefix. Rewrite it so /api and /assets match
-  // the routes below whether or not the proxy strips the prefix.
-  app.use((req, _res, next) => {
-    const url = req.url || '/';
-    if (url === APP_BASE_PATH || url.startsWith(`${APP_BASE_PATH}/`) || url.startsWith(`${APP_BASE_PATH}?`)) {
-      const stripped = url.slice(APP_BASE_PATH.length);
-      req.url = stripped.length > 0 ? stripped : '/';
+  app.get('/api/broadcasters', async (_req, res) => {
+    try {
+      const broadcasters = await loadBroadcasters();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ broadcasters });
+    } catch {
+      res.status(500).json({ error: 'Yayıncılar yüklenemedi.' });
     }
-    next();
+  });
+
+  app.post('/api/broadcasters', async (req, res) => {
+    try {
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const rawMain = typeof req.body?.mainUrl === 'string' ? req.body.mainUrl : '';
+      const rawBackup = typeof req.body?.backupUrl === 'string' ? req.body.backupUrl : '';
+
+      if (!name || name.length > 60) {
+        res.status(400).json({ error: 'Geçerli bir yayıncı adı girin (en fazla 60 karakter).' });
+        return;
+      }
+
+      const mainUrl = validateStreamUrl(rawMain);
+      if (!mainUrl) {
+        res.status(400).json({ error: 'Geçerli bir Primary (Ana) stream URL girin (http:// veya https://).' });
+        return;
+      }
+
+      let backupUrl = mainUrl;
+      if (rawBackup.trim()) {
+        const validatedBackup = validateStreamUrl(rawBackup);
+        if (!validatedBackup) {
+          res.status(400).json({ error: 'Geçerli bir Secondary (Yedek) stream URL girin (http:// veya https://).' });
+          return;
+        }
+        backupUrl = validatedBackup;
+      }
+
+      const current = await loadBroadcasters();
+      const newBroadcaster: Broadcaster = {
+        id: slugifyId(name, current),
+        name,
+        streams: {
+          MAIN: mainUrl,
+          BACKUP: backupUrl,
+        },
+      };
+
+      const updated = [...current, newBroadcaster];
+      await saveBroadcasters(updated);
+
+      res.status(201).json({ broadcaster: newBroadcaster, broadcasters: updated });
+    } catch {
+      res.status(500).json({ error: 'Yayıncı eklenirken bir hata oluştu.' });
+    }
+  });
+
+  app.delete('/api/broadcasters/:id', async (req, res) => {
+    try {
+      const { id } = req.params;
+      const current = await loadBroadcasters();
+      const exists = current.some((b) => b.id === id);
+      if (!exists) {
+        res.status(404).json({ error: 'Yayıncı bulunamadı.' });
+        return;
+      }
+
+      const updated = current.filter((b) => b.id !== id);
+      await saveBroadcasters(updated);
+      res.json({ broadcasters: updated });
+    } catch {
+      res.status(500).json({ error: 'Yayıncı silinirken bir hata oluştu.' });
+    }
   });
 
   app.get('/api/status', async (req, res) => {
@@ -107,11 +257,12 @@ async function startServer() {
     }
   });
 
-  app.get('/api/stream/:broadcasterId/:node/*', (req, res) => {
+  app.get('/api/stream/:broadcasterId/:node/*', async (req, res) => {
     const { broadcasterId, node } = req.params;
     const rawSubPath = (req.params as Record<string, string>)[0] || '';
 
-    const broadcaster = BROADCASTERS.find((b) => b.id === broadcasterId);
+    const broadcasters = await loadBroadcasters();
+    const broadcaster = broadcasters.find((b) => b.id === broadcasterId);
     if (!broadcaster) {
       res.status(404).send('Unknown broadcaster');
       return;

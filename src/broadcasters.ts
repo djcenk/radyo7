@@ -9,7 +9,7 @@ export interface Broadcaster {
   streams: StreamSet;
 }
 
-export const BROADCASTERS: Broadcaster[] = [
+export const DEFAULT_BROADCASTERS: Broadcaster[] = [
   {
     id: 'eda',
     name: 'Eda',
