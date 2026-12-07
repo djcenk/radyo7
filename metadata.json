@@ -1,0 +1,6 @@
+{
+  "name": "Radyo 7 Canlı Yayın",
+  "description": "Modern radio player with redundant HLS stream failover, live buffer monitoring, and interactive visualizations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
