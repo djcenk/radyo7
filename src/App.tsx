@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { DEFAULT_BROADCASTERS, type Broadcaster } from './broadcasters';
+import { APP_BASE_PATH } from '../basePath';
 
 type NodeType = 'MAIN' | 'BACKUP';
 type PlayerStatus = 'idle' | 'loading' | 'playing' | 'error' | 'stalled' | 'reconnecting';
@@ -52,7 +53,7 @@ function getInitialBuffer(): number {
 }
 
 function getProxyStreamUrl(broadcasterId: string, node: NodeType): string {
-  return `/api/stream/${encodeURIComponent(broadcasterId)}/${node.toLowerCase()}/playlist.m3u8`;
+  return `${APP_BASE_PATH}/api/stream/${encodeURIComponent(broadcasterId)}/${node.toLowerCase()}/playlist.m3u8`;
 }
 
 function clampLiveSyncCount(bufferSeconds: number): number {
@@ -145,7 +146,9 @@ export default function App() {
   const fetchBroadcasterStatus = useCallback(async (force = false) => {
     setIsRefreshingStatus(true);
     try {
-      const res = await fetch(force ? '/api/status?refresh=1' : '/api/status', {
+      const res = await fetch(
+        force ? `${APP_BASE_PATH}/api/status?refresh=1` : `${APP_BASE_PATH}/api/status`,
+        {
         cache: 'no-store',
       });
       if (res.ok) {
@@ -392,7 +395,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/broadcasters', { cache: 'no-store' });
+        const res = await fetch(`${APP_BASE_PATH}/api/broadcasters`, { cache: 'no-store' });
         if (res.ok && !cancelled) {
           const data = await res.json();
           if (Array.isArray(data?.broadcasters)) {
@@ -563,7 +566,7 @@ export default function App() {
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/broadcasters', {
+      const res = await fetch(`${APP_BASE_PATH}/api/broadcasters`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -605,7 +608,7 @@ export default function App() {
   const handleDeleteBroadcaster = async (id: string) => {
     setDeletingId(id);
     try {
-      const res = await fetch(`/api/broadcasters/${encodeURIComponent(id)}`, {
+      const res = await fetch(`${APP_BASE_PATH}/api/broadcasters/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
       const data = await res.json();

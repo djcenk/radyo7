@@ -5,6 +5,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_BROADCASTERS, type Broadcaster } from './src/broadcasters.ts';
+import { APP_BASE_PATH } from './basePath.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -171,6 +172,17 @@ async function startServer() {
   await loadBroadcasters();
   const app = express();
   app.use(express.json());
+
+  // Traefik keeps the /radyo7 prefix. Rewrite it so /api and /assets match
+  // the routes below whether or not the proxy strips the prefix.
+  app.use((req, _res, next) => {
+    const url = req.url || '/';
+    if (url === APP_BASE_PATH || url.startsWith(`${APP_BASE_PATH}/`) || url.startsWith(`${APP_BASE_PATH}?`)) {
+      const stripped = url.slice(APP_BASE_PATH.length);
+      req.url = stripped.length > 0 ? stripped : '/';
+    }
+    next();
+  });
 
   app.get('/api/broadcasters', async (_req, res) => {
     try {
