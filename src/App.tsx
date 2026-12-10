@@ -52,8 +52,14 @@ function getInitialBuffer(): number {
   return DEFAULT_BUFFER_SECONDS;
 }
 
-function getProxyStreamUrl(broadcasterId: string, node: NodeType): string {
-  return `${APP_BASE_PATH}/api/stream/${encodeURIComponent(broadcasterId)}/${node.toLowerCase()}/playlist.m3u8`;
+function getPlaybackUrl(broadcaster: Broadcaster, node: NodeType): string {
+  const raw = broadcaster.streams[node].trim();
+  // Plain HTTP streams must be played directly. Wrapping them in the HTTPS
+  // /api/stream proxy upgrades the URL and the browser blocks the media.
+  if (/^http:\/\//i.test(raw)) {
+    return raw;
+  }
+  return `${APP_BASE_PATH}/api/stream/${encodeURIComponent(broadcaster.id)}/${node.toLowerCase()}/playlist.m3u8`;
 }
 
 function clampLiveSyncCount(bufferSeconds: number): number {
@@ -203,7 +209,7 @@ export default function App() {
       setActiveNode(node);
       setStatus(reconnectAttempt > 0 ? 'reconnecting' : shouldPlay ? 'loading' : 'idle');
 
-      const streamUrl = getProxyStreamUrl(broadcaster.id, node);
+      const streamUrl = getPlaybackUrl(broadcaster, node);
       const bufferSec = targetBufferRef.current;
 
       let hasPlayedInSession = false;
