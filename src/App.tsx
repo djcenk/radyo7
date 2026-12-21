@@ -62,10 +62,6 @@ function getPlaybackUrl(broadcaster: Broadcaster, node: NodeType): string {
   return `${APP_BASE_PATH}/api/stream/${encodeURIComponent(broadcaster.id)}/${node.toLowerCase()}/playlist.m3u8`;
 }
 
-function clampLiveSyncCount(bufferSeconds: number): number {
-  return Math.min(Math.max(Math.round(bufferSeconds / 5), 1), 4);
-}
-
 type AudioSlot = 'A' | 'B';
 
 function otherSlot(slot: AudioSlot): AudioSlot {
@@ -92,56 +88,36 @@ function positionIsBuffered(audio: HTMLAudioElement, time: number): boolean {
   return false;
 }
 
-type TimelineFrag = {
-  sn: number | 'initSegment';
-  start: number;
-  duration: number;
-  programDateTime: number | null;
-};
-
-function timelineOf(hls: Hls | null): { targetduration: number; fragments: TimelineFrag[] } | null {
-  if (!hls || !hls.levels?.length) return null;
-  const preferred = hls.currentLevel >= 0 ? hls.currentLevel : 0;
-  const level = hls.levels[preferred]?.details ? hls.levels[preferred] : hls.levels.find((item) => item.details);
-  const details = level?.details;
-  if (!details?.fragments?.length) return null;
-  return {
-    targetduration: details.targetduration || 0,
-    fragments: details.fragments.map((frag) => ({
-      sn: frag.sn,
-      start: frag.start,
-      duration: frag.duration,
-      programDateTime: frag.programDateTime ?? null,
-    })),
-  };
-}
-
-function fragAtTime(fragments: TimelineFrag[], time: number): TimelineFrag | null {
-  const media = fragments.filter((frag) => frag.sn !== 'initSegment');
-  if (!media.length) return null;
-  return (
-    media.find((frag) => time >= frag.start && time < frag.start + frag.duration + 0.08) ??
-    media[media.length - 1]
-  );
-}
-
-function segmentLength(timeline: { targetduration: number; fragments: TimelineFrag[] } | null): number {
-  const frag = timeline?.fragments.find((item) => item.sn !== 'initSegment');
-  return Math.max(frag?.duration || timeline?.targetduration || 4, 1);
-}
-
-const EARLY_SWITCH_SECONDS = 2;
-const STANDBY_READY_SECONDS = 1.5;
+const EARLY_SWITCH_SECONDS = 3;
+const STANDBY_READY_SECONDS = 2;
 const PROMOTE_COOLDOWN_MS = 4000;
+const EDGE_STARVE_SECONDS = 1;
+
+// Play behind the live edge so the forward buffer is not stuck at ~0.1s.
+// Count-based sync collapses when the playlist target duration is tiny.
+function liveHoldSeconds(bufferSec: number, standby: boolean): number {
+  if (standby) return 6;
+  return Math.min(10, Math.max(6, Math.min(bufferSec, 10)));
+}
+
+function applyLiveHold(hls: Hls, bufferSec: number, standby: boolean, hold = liveHoldSeconds(bufferSec, standby)) {
+  const maxBuffer = standby ? Math.min(Math.max(bufferSec, 6), 8) : bufferSec;
+  hls.config.maxBufferLength = maxBuffer;
+  hls.config.maxMaxBufferLength = standby ? 12 : Math.max(bufferSec * 2, 60);
+  hls.config.liveSyncDuration = hold;
+  hls.config.liveMaxLatencyDuration = Math.max(standby ? 12 : bufferSec, hold + 4);
+  hls.config.backBufferLength = standby ? 30 : 90;
+}
 
 function createPlayerHls(bufferSec: number, standby: boolean): Hls {
+  const hold = liveHoldSeconds(bufferSec, standby);
+  const maxBuffer = standby ? Math.min(Math.max(bufferSec, 6), 8) : bufferSec;
   return new Hls({
-    maxBufferLength: standby ? Math.min(Math.max(bufferSec, 6), 8) : bufferSec,
+    maxBufferLength: maxBuffer,
     maxMaxBufferLength: standby ? 12 : Math.max(bufferSec * 2, 60),
-    // Both nodes share one encoder timeline, so they target the same live edge.
-    liveSyncDurationCount: clampLiveSyncCount(bufferSec),
-    liveMaxLatencyDurationCount: Math.max(clampLiveSyncCount(bufferSec) + 3, 7),
-    backBufferLength: standby ? 30 : 60,
+    liveSyncDuration: hold,
+    liveMaxLatencyDuration: Math.max(standby ? 12 : bufferSec, hold + 4),
+    backBufferLength: standby ? 30 : 90,
     lowLatencyMode: false,
     enableWorker: true,
     highBufferWatchdogPeriod: 3,
@@ -158,11 +134,7 @@ function createPlayerHls(bufferSec: number, standby: boolean): Hls {
 }
 
 function applyHlsRole(hls: Hls, bufferSec: number, standby: boolean) {
-  hls.config.maxBufferLength = standby ? Math.min(Math.max(bufferSec, 6), 8) : bufferSec;
-  hls.config.maxMaxBufferLength = standby ? 12 : Math.max(bufferSec * 2, 60);
-  hls.config.liveSyncDurationCount = clampLiveSyncCount(bufferSec);
-  hls.config.liveMaxLatencyDurationCount = Math.max(clampLiveSyncCount(bufferSec) + 3, 7);
-  hls.config.backBufferLength = standby ? 30 : 60;
+  applyLiveHold(hls, bufferSec, standby);
 }
 
 // Playback uses the stream URL directly in the browser. The Coolify host often
@@ -220,8 +192,9 @@ export default function App() {
   const standbyGaveUpRef = useRef<string | null>(null);
   const lastPromoteAtRef = useRef(0);
   const pendingSwitchRef = useRef<{ node: NodeType; shouldPlay: boolean } | null>(null);
-  const alignStandbyRef = useRef<() => void>(() => {});
   const failoverRef = useRef<(trigger: 'low' | 'stall') => boolean>(() => false);
+  const edgeStarveSinceRef = useRef<number | null>(null);
+  const lastEdgeNudgeAtRef = useRef(0);
   const playSessionIdRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const statusClearTimerRef = useRef<number | null>(null);
@@ -458,7 +431,6 @@ export default function App() {
       });
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         if (slotMetaRef.current[warm]?.url !== url) return;
-        alignStandbyRef.current();
         failoverRef.current('low');
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
@@ -563,10 +535,9 @@ export default function App() {
             destroySlot(previous);
           });
           previousHls.on(Hls.Events.FRAG_BUFFERED, () => {
-            alignStandbyRef.current();
+            failoverRef.current('low');
           });
         }
-        window.setTimeout(() => alignStandbyRef.current(), 500);
       }
 
       return true;
@@ -576,73 +547,6 @@ export default function App() {
 
   const tryPromoteRef = useRef(tryPromoteWarm);
   tryPromoteRef.current = tryPromoteWarm;
-
-  const alignStandby = useCallback(() => {
-    const audible = audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
-    const warmSlot = otherSlot(audibleSlotRef.current);
-    const warm = warmSlot === 'A' ? audioRef.current : audioBRef.current;
-    const activeHls = audibleSlotRef.current === 'A' ? hlsRef.current : hlsBRef.current;
-    const warmHls = warmSlot === 'A' ? hlsRef.current : hlsBRef.current;
-    if (!audible || !warm || !slotMetaRef.current[warmSlot]) return;
-    if (audible.paused || audible.readyState < 2) return;
-
-    if (warm.paused) {
-      warm.muted = true;
-      warm.volume = 0;
-      void warm.play().catch(() => {});
-      return;
-    }
-
-    const activeTimeline = timelineOf(activeHls);
-    const warmTimeline = timelineOf(warmHls);
-    const tolerance = Math.max(segmentLength(activeTimeline), segmentLength(warmTimeline));
-    const activeFrag = activeTimeline ? fragAtTime(activeTimeline.fragments, audible.currentTime) : null;
-    let target: number | null = null;
-
-    if (activeFrag && warmTimeline) {
-      const offset = Math.min(
-        Math.max(0, audible.currentTime - activeFrag.start),
-        Math.max(0, activeFrag.duration - 0.05)
-      );
-      const byPdt =
-        activeFrag.programDateTime != null
-          ? warmTimeline.fragments.find(
-              (frag) =>
-                frag.programDateTime != null &&
-                Math.abs(frag.programDateTime - (activeFrag.programDateTime! + offset * 1000)) <
-                  tolerance * 1000
-            )
-          : undefined;
-      const bySn = warmTimeline.fragments.find((frag) => frag.sn === activeFrag.sn);
-      const warmFrag = byPdt ?? bySn;
-      if (warmFrag && warmFrag.sn !== 'initSegment') {
-        const pdtOffset =
-          activeFrag.programDateTime != null && warmFrag.programDateTime != null
-            ? (activeFrag.programDateTime + offset * 1000 - warmFrag.programDateTime) / 1000
-            : offset;
-        target =
-          warmFrag.start +
-          Math.min(Math.max(0, pdtOffset), Math.max(0, warmFrag.duration - 0.05));
-      }
-    }
-
-    if (target == null && warm.seekable.length > 0) {
-      const start = warm.seekable.start(0);
-      const end = warm.seekable.end(warm.seekable.length - 1);
-      if (audible.currentTime >= start && audible.currentTime <= end) {
-        target = audible.currentTime;
-      }
-    }
-
-    if (target == null || Math.abs(warm.currentTime - target) <= tolerance) return;
-    if (!positionIsBuffered(warm, target)) return;
-    try {
-      warm.currentTime = target;
-    } catch {
-      // Seek can throw while the element is reloading.
-    }
-  }, []);
-  alignStandbyRef.current = alignStandby;
 
   const considerFailover = useCallback(
     (trigger: 'low' | 'stall') => {
@@ -660,11 +564,12 @@ export default function App() {
       const warmAudio = warm === 'A' ? audioRef.current : audioBRef.current;
       const warmAhead = warmAudio ? bufferedAhead(warmAudio) : 0;
 
+      const standbyReady =
+        warmAhead >= STANDBY_READY_SECONDS && (warmAudio?.readyState ?? 0) >= 2;
       if (!pending) {
-        const low = ahead < EARLY_SWITCH_SECONDS;
-        const stalledAndBehind = trigger === 'stall' && warmAhead >= ahead + 1;
-        if (!low && !stalledAndBehind) return false;
-        if (warmAhead < EARLY_SWITCH_SECONDS || warmAhead + 0.25 < ahead) return false;
+        if (!standbyReady) return false;
+        const starving = ahead < EARLY_SWITCH_SECONDS;
+        if (trigger === 'low' && !starving) return false;
       }
 
       const switched = tryPromoteWarm(node, pending?.shouldPlay ?? true, true);
@@ -684,10 +589,53 @@ export default function App() {
   );
   failoverRef.current = considerFailover;
 
-  useEffect(() => {
-    const timer = window.setInterval(() => alignStandbyRef.current(), 5000);
-    return () => window.clearInterval(timer);
+  const nudgeActiveOffLiveEdge = useCallback(() => {
+    const slot = audibleSlotRef.current;
+    const audio = slot === 'A' ? audioRef.current : audioBRef.current;
+    const hls = slot === 'A' ? hlsRef.current : hlsBRef.current;
+    if (!audio || !hls || audio.paused || !isPlayingRef.current) return;
+    const ahead = bufferedAhead(audio);
+    const dataArriving = audio.readyState >= 2 && audio.networkState !== HTMLMediaElement.NETWORK_NO_SOURCE;
+    if (ahead >= EDGE_STARVE_SECONDS || !dataArriving) {
+      if (ahead >= EDGE_STARVE_SECONDS) edgeStarveSinceRef.current = null;
+      return;
+    }
+    const now = Date.now();
+    if (edgeStarveSinceRef.current == null) {
+      edgeStarveSinceRef.current = now;
+      return;
+    }
+    if (now - edgeStarveSinceRef.current < 2500) return;
+    if (now - lastEdgeNudgeAtRef.current < 8000) return;
+
+    const bufferSec = targetBufferRef.current;
+    const hold = Math.min(10, Math.max(liveHoldSeconds(bufferSec, false), 8));
+    applyLiveHold(hls, bufferSec, false, hold);
+    lastEdgeNudgeAtRef.current = now;
+    if (audio.seekable.length === 0) return;
+    const end = audio.seekable.end(audio.seekable.length - 1);
+    const target = Math.max(audio.seekable.start(0), end - hold);
+    if (audio.currentTime <= target + 0.75) return;
+    if (!positionIsBuffered(audio, target)) return;
+    try {
+      audio.currentTime = target;
+    } catch {
+      // Ignore seek races while the element is reloading.
+    }
   }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const audio = audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
+      if (!audio || audio.paused) return;
+      const ahead = bufferedAhead(audio);
+      if (ahead < EARLY_SWITCH_SECONDS || pendingSwitchRef.current) {
+        failoverRef.current(ahead < 0.4 ? 'stall' : 'low');
+      }
+      nudgeActiveOffLiveEdge();
+    }, 400);
+    return () => window.clearInterval(timer);
+  }, [nudgeActiveOffLiveEdge]);
   const loadStreamRef = useRef<
     (
       broadcaster: Broadcaster,
@@ -953,9 +901,11 @@ export default function App() {
 
     const audibleHls = audibleSlotRef.current === 'A' ? hlsRef.current : hlsBRef.current;
     if (audibleHls) {
-      audibleHls.config.maxBufferLength = targetBuffer;
-      audibleHls.config.maxMaxBufferLength = Math.max(targetBuffer * 2, 60);
-      audibleHls.config.liveSyncDurationCount = clampLiveSyncCount(targetBuffer);
+      applyLiveHold(audibleHls, targetBuffer, false);
+    }
+    const warmHls = audibleSlotRef.current === 'A' ? hlsBRef.current : hlsRef.current;
+    if (warmHls) {
+      applyLiveHold(warmHls, targetBuffer, true);
     }
   }, [targetBuffer]);
 
