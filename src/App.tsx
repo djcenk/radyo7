@@ -66,6 +66,48 @@ function clampLiveSyncCount(bufferSeconds: number): number {
   return Math.min(Math.max(Math.round(bufferSeconds / 5), 1), 4);
 }
 
+// Playback uses the stream URL directly in the browser. The Coolify host often
+// cannot reach the primary origin, so a server-side fetch of playlist.m3u8
+// reports a false OFFLINE while the listener is on air. Probe from the client.
+async function probePlaylist(url: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (!res.ok) return false;
+    const text = await res.text();
+    if (!text.includes('#EXTM3U')) return false;
+
+    const variant = text
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && !line.startsWith('#') && /\.m3u8(\?|$)/i.test(line));
+
+    if (!variant) {
+      return text.includes('#EXTINF');
+    }
+
+    const mediaUrl = new URL(variant, url).toString();
+    const mediaController = new AbortController();
+    const mediaTimer = window.setTimeout(() => mediaController.abort(), 6000);
+    try {
+      const mediaRes = await fetch(mediaUrl, {
+        cache: 'no-store',
+        signal: mediaController.signal,
+      });
+      if (!mediaRes.ok) return false;
+      const media = await mediaRes.text();
+      return media.includes('#EXTM3U') && media.includes('#EXTINF');
+    } finally {
+      window.clearTimeout(mediaTimer);
+    }
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export default function App() {
   const audioRef = useRef<HTMLAudioElement>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -149,20 +191,27 @@ export default function App() {
     setCurrentTime(0);
   }, [clearTimers]);
 
-  const fetchBroadcasterStatus = useCallback(async (force = false) => {
+  const broadcastersRef = useRef(broadcasters);
+  broadcastersRef.current = broadcasters;
+
+  const fetchBroadcasterStatus = useCallback(async (_force = false) => {
     setIsRefreshingStatus(true);
     try {
-      const res = await fetch(
-        force ? `${APP_BASE_PATH}/api/status?refresh=1` : `${APP_BASE_PATH}/api/status`,
-        {
-        cache: 'no-store',
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.broadcasters) {
-          setBroadcasterStatus(data.broadcasters);
-        }
-      }
+      const list = broadcastersRef.current;
+      const entries = await Promise.all(
+        list.map(async (broadcaster) => {
+          const main = await probePlaylist(broadcaster.streams.MAIN);
+          const backup =
+            broadcaster.streams.BACKUP === broadcaster.streams.MAIN
+              ? main
+              : await probePlaylist(broadcaster.streams.BACKUP);
+          return [
+            broadcaster.id,
+            { main, backup, online: main || backup },
+          ] as const;
+        })
+      );
+      setBroadcasterStatus(Object.fromEntries(entries));
     } catch {
       // Ignore transient status poll errors
     } finally {
@@ -903,12 +952,9 @@ export default function App() {
             </div>
 
             <div className="text-center z-10 mb-8">
-              <h2 className="text-4xl font-black text-white mb-2 tracking-tight">
+              <h2 className="text-4xl font-black text-white mb-4 tracking-tight">
                 {currentBroadcaster ? currentBroadcaster.name : 'Yayıncı Seçilmedi'}
               </h2>
-              <p className="text-slate-500 text-xs font-bold uppercase tracking-[0.4em] mb-4">
-                MPEG 224 KBPS STEREO
-              </p>
 
               <AnimatePresence>
                 {errorMessage && (
