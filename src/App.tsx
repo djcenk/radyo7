@@ -73,18 +73,75 @@ function otherSlot(slot: AudioSlot): AudioSlot {
 }
 
 function bufferedAhead(audio: HTMLAudioElement): number {
-  if (audio.buffered.length === 0) return 0;
-  const end = audio.buffered.end(audio.buffered.length - 1);
-  return Math.max(0, end - audio.currentTime);
+  const t = audio.currentTime;
+  for (let i = 0; i < audio.buffered.length; i += 1) {
+    const start = audio.buffered.start(i);
+    const end = audio.buffered.end(i);
+    if (t >= start - 0.05 && t <= end) return Math.max(0, end - t);
+    if (start > t + 0.05) return 0;
+  }
+  return 0;
 }
+
+function positionIsBuffered(audio: HTMLAudioElement, time: number): boolean {
+  for (let i = 0; i < audio.buffered.length; i += 1) {
+    const start = audio.buffered.start(i);
+    const end = audio.buffered.end(i);
+    if (time >= start && time <= end - 0.15) return true;
+  }
+  return false;
+}
+
+type TimelineFrag = {
+  sn: number | 'initSegment';
+  start: number;
+  duration: number;
+  programDateTime: number | null;
+};
+
+function timelineOf(hls: Hls | null): { targetduration: number; fragments: TimelineFrag[] } | null {
+  if (!hls || !hls.levels?.length) return null;
+  const preferred = hls.currentLevel >= 0 ? hls.currentLevel : 0;
+  const level = hls.levels[preferred]?.details ? hls.levels[preferred] : hls.levels.find((item) => item.details);
+  const details = level?.details;
+  if (!details?.fragments?.length) return null;
+  return {
+    targetduration: details.targetduration || 0,
+    fragments: details.fragments.map((frag) => ({
+      sn: frag.sn,
+      start: frag.start,
+      duration: frag.duration,
+      programDateTime: frag.programDateTime ?? null,
+    })),
+  };
+}
+
+function fragAtTime(fragments: TimelineFrag[], time: number): TimelineFrag | null {
+  const media = fragments.filter((frag) => frag.sn !== 'initSegment');
+  if (!media.length) return null;
+  return (
+    media.find((frag) => time >= frag.start && time < frag.start + frag.duration + 0.08) ??
+    media[media.length - 1]
+  );
+}
+
+function segmentLength(timeline: { targetduration: number; fragments: TimelineFrag[] } | null): number {
+  const frag = timeline?.fragments.find((item) => item.sn !== 'initSegment');
+  return Math.max(frag?.duration || timeline?.targetduration || 4, 1);
+}
+
+const EARLY_SWITCH_SECONDS = 2;
+const STANDBY_READY_SECONDS = 1.5;
+const PROMOTE_COOLDOWN_MS = 4000;
 
 function createPlayerHls(bufferSec: number, standby: boolean): Hls {
   return new Hls({
     maxBufferLength: standby ? Math.min(Math.max(bufferSec, 6), 8) : bufferSec,
     maxMaxBufferLength: standby ? 12 : Math.max(bufferSec * 2, 60),
-    liveSyncDurationCount: standby ? 2 : clampLiveSyncCount(bufferSec),
-    liveMaxLatencyDurationCount: 7,
-    backBufferLength: standby ? 10 : 60,
+    // Both nodes share one encoder timeline, so they target the same live edge.
+    liveSyncDurationCount: clampLiveSyncCount(bufferSec),
+    liveMaxLatencyDurationCount: Math.max(clampLiveSyncCount(bufferSec) + 3, 7),
+    backBufferLength: standby ? 30 : 60,
     lowLatencyMode: false,
     enableWorker: true,
     highBufferWatchdogPeriod: 3,
@@ -98,6 +155,14 @@ function createPlayerHls(bufferSec: number, standby: boolean): Hls {
     fragLoadingMaxRetry: standby ? 2 : 8,
     fragLoadingRetryDelay: 1000,
   });
+}
+
+function applyHlsRole(hls: Hls, bufferSec: number, standby: boolean) {
+  hls.config.maxBufferLength = standby ? Math.min(Math.max(bufferSec, 6), 8) : bufferSec;
+  hls.config.maxMaxBufferLength = standby ? 12 : Math.max(bufferSec * 2, 60);
+  hls.config.liveSyncDurationCount = clampLiveSyncCount(bufferSec);
+  hls.config.liveMaxLatencyDurationCount = Math.max(clampLiveSyncCount(bufferSec) + 3, 7);
+  hls.config.backBufferLength = standby ? 30 : 60;
 }
 
 // Playback uses the stream URL directly in the browser. The Coolify host often
@@ -153,6 +218,10 @@ export default function App() {
     B: null,
   });
   const standbyGaveUpRef = useRef<string | null>(null);
+  const lastPromoteAtRef = useRef(0);
+  const pendingSwitchRef = useRef<{ node: NodeType; shouldPlay: boolean } | null>(null);
+  const alignStandbyRef = useRef<() => void>(() => {});
+  const failoverRef = useRef<(trigger: 'low' | 'stall') => boolean>(() => false);
   const playSessionIdRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const statusClearTimerRef = useRef<number | null>(null);
@@ -355,10 +424,18 @@ export default function App() {
       return;
     }
 
-    if (warmMeta?.url === url) return;
+    const audio = warm === 'A' ? audioRef.current : audioBRef.current;
+
+    if (warmMeta?.url === url) {
+      if (audio) {
+        audio.muted = true;
+        audio.volume = 0;
+        if (audio.paused) void audio.play().catch(() => {});
+      }
+      return;
+    }
 
     destroySlot(warm);
-    const audio = warm === 'A' ? audioRef.current : audioBRef.current;
     if (!audio) return;
 
     audio.muted = true;
@@ -378,6 +455,11 @@ export default function App() {
         audio.muted = true;
         audio.volume = 0;
         void audio.play().catch(() => {});
+      });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        if (slotMetaRef.current[warm]?.url !== url) return;
+        alignStandbyRef.current();
+        failoverRef.current('low');
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
@@ -410,15 +492,23 @@ export default function App() {
       const audio = warm === 'A' ? audioRef.current : audioBRef.current;
       if (!meta || meta.node !== node || !audio) return false;
       if (meta.url !== getPlaybackUrl(broadcaster, node)) return false;
-      if (bufferedAhead(audio) < 1.5) return false;
+      if (bufferedAhead(audio) < STANDBY_READY_SECONDS || audio.readyState < 2) return false;
 
       const previous = audibleSlotRef.current;
+      const previousAudio = previous === 'A' ? audioRef.current : audioBRef.current;
       const previousHls = previous === 'A' ? hlsRef.current : hlsBRef.current;
       if (previousHls) previousHls.removeAllListeners();
 
       audibleSlotRef.current = warm;
+      lastPromoteAtRef.current = Date.now();
+      pendingSwitchRef.current = null;
       setActiveNode(node);
       applyOutputGain();
+
+      const bufferSec = targetBufferRef.current;
+      const promotedHlsEarly = warm === 'A' ? hlsRef.current : hlsBRef.current;
+      if (promotedHlsEarly) applyHlsRole(promotedHlsEarly, bufferSec, false);
+      if (previousHls) applyHlsRole(previousHls, bufferSec, true);
 
       if (shouldPlay) {
         audio
@@ -461,13 +551,22 @@ export default function App() {
         const failedUrl = slotMetaRef.current[previous]?.url;
         if (failedUrl) standbyGaveUpRef.current = failedUrl;
         destroySlot(previous);
-      } else if (previousHls) {
-        const prevUrl = slotMetaRef.current[previous]?.url;
-        previousHls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (!data.fatal) return;
-          if (prevUrl) standbyGaveUpRef.current = prevUrl;
-          destroySlot(previous);
-        });
+      } else if (previousAudio) {
+        previousAudio.muted = true;
+        previousAudio.volume = 0;
+        if (previousAudio.paused) void previousAudio.play().catch(() => {});
+        if (previousHls) {
+          const prevUrl = slotMetaRef.current[previous]?.url;
+          previousHls.on(Hls.Events.ERROR, (_evt, data) => {
+            if (!data.fatal) return;
+            if (prevUrl) standbyGaveUpRef.current = prevUrl;
+            destroySlot(previous);
+          });
+          previousHls.on(Hls.Events.FRAG_BUFFERED, () => {
+            alignStandbyRef.current();
+          });
+        }
+        window.setTimeout(() => alignStandbyRef.current(), 500);
       }
 
       return true;
@@ -477,6 +576,118 @@ export default function App() {
 
   const tryPromoteRef = useRef(tryPromoteWarm);
   tryPromoteRef.current = tryPromoteWarm;
+
+  const alignStandby = useCallback(() => {
+    const audible = audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
+    const warmSlot = otherSlot(audibleSlotRef.current);
+    const warm = warmSlot === 'A' ? audioRef.current : audioBRef.current;
+    const activeHls = audibleSlotRef.current === 'A' ? hlsRef.current : hlsBRef.current;
+    const warmHls = warmSlot === 'A' ? hlsRef.current : hlsBRef.current;
+    if (!audible || !warm || !slotMetaRef.current[warmSlot]) return;
+    if (audible.paused || audible.readyState < 2) return;
+
+    if (warm.paused) {
+      warm.muted = true;
+      warm.volume = 0;
+      void warm.play().catch(() => {});
+      return;
+    }
+
+    const activeTimeline = timelineOf(activeHls);
+    const warmTimeline = timelineOf(warmHls);
+    const tolerance = Math.max(segmentLength(activeTimeline), segmentLength(warmTimeline));
+    const activeFrag = activeTimeline ? fragAtTime(activeTimeline.fragments, audible.currentTime) : null;
+    let target: number | null = null;
+
+    if (activeFrag && warmTimeline) {
+      const offset = Math.min(
+        Math.max(0, audible.currentTime - activeFrag.start),
+        Math.max(0, activeFrag.duration - 0.05)
+      );
+      const byPdt =
+        activeFrag.programDateTime != null
+          ? warmTimeline.fragments.find(
+              (frag) =>
+                frag.programDateTime != null &&
+                Math.abs(frag.programDateTime - (activeFrag.programDateTime! + offset * 1000)) <
+                  tolerance * 1000
+            )
+          : undefined;
+      const bySn = warmTimeline.fragments.find((frag) => frag.sn === activeFrag.sn);
+      const warmFrag = byPdt ?? bySn;
+      if (warmFrag && warmFrag.sn !== 'initSegment') {
+        const pdtOffset =
+          activeFrag.programDateTime != null && warmFrag.programDateTime != null
+            ? (activeFrag.programDateTime + offset * 1000 - warmFrag.programDateTime) / 1000
+            : offset;
+        target =
+          warmFrag.start +
+          Math.min(Math.max(0, pdtOffset), Math.max(0, warmFrag.duration - 0.05));
+      }
+    }
+
+    if (target == null && warm.seekable.length > 0) {
+      const start = warm.seekable.start(0);
+      const end = warm.seekable.end(warm.seekable.length - 1);
+      if (audible.currentTime >= start && audible.currentTime <= end) {
+        target = audible.currentTime;
+      }
+    }
+
+    if (target == null || Math.abs(warm.currentTime - target) <= tolerance) return;
+    if (!positionIsBuffered(warm, target)) return;
+    try {
+      warm.currentTime = target;
+    } catch {
+      // Seek can throw while the element is reloading.
+    }
+  }, []);
+  alignStandbyRef.current = alignStandby;
+
+  const considerFailover = useCallback(
+    (trigger: 'low' | 'stall') => {
+      const pending = pendingSwitchRef.current;
+      const broadcaster = currentBroadcasterRef.current;
+      if (!broadcaster || broadcaster.streams.MAIN === broadcaster.streams.BACKUP) return false;
+      if (!pending && !isPlayingRef.current) return false;
+      if (!pending && Date.now() - lastPromoteAtRef.current < PROMOTE_COOLDOWN_MS) return false;
+
+      const audible = audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
+      if (!audible) return false;
+      const ahead = bufferedAhead(audible);
+      const node: NodeType = pending?.node ?? (activeNodeRef.current === 'MAIN' ? 'BACKUP' : 'MAIN');
+      const warm = otherSlot(audibleSlotRef.current);
+      const warmAudio = warm === 'A' ? audioRef.current : audioBRef.current;
+      const warmAhead = warmAudio ? bufferedAhead(warmAudio) : 0;
+
+      if (!pending) {
+        const low = ahead < EARLY_SWITCH_SECONDS;
+        const stalledAndBehind = trigger === 'stall' && warmAhead >= ahead + 1;
+        if (!low && !stalledAndBehind) return false;
+        if (warmAhead < EARLY_SWITCH_SECONDS || warmAhead + 0.25 < ahead) return false;
+      }
+
+      const switched = tryPromoteWarm(node, pending?.shouldPlay ?? true, true);
+      if (!switched) return false;
+      if (!pending) {
+        setErrorMessage(
+          node === 'BACKUP'
+            ? `${broadcaster.name} ara belleği azaldı. Yedek sunucuya geçiliyor...`
+            : `${broadcaster.name} ara belleği azaldı. Ana sunucuya geçiliyor...`
+        );
+      } else {
+        setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
+      }
+      return true;
+    },
+    [tryPromoteWarm]
+  );
+  failoverRef.current = considerFailover;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => alignStandbyRef.current(), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
   const loadStreamRef = useRef<
     (
       broadcaster: Broadcaster,
@@ -497,6 +708,7 @@ export default function App() {
     ) => {
       const sessionId = existingSessionId ?? ++playSessionIdRef.current;
       if (existingSessionId === undefined) {
+        pendingSwitchRef.current = null;
         teardownPlayer();
         setPlayerEpoch((n) => n + 1);
       } else {
@@ -601,11 +813,14 @@ export default function App() {
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           if (sessionId !== playSessionIdRef.current) return;
-          if (audio.buffered.length > 0) {
-            const bufferedEnd = audio.buffered.end(audio.buffered.length - 1);
-            const ahead = Math.max(0, bufferedEnd - audio.currentTime);
-            setBufferedSeconds(ahead);
-            setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
+          const ahead = bufferedAhead(audio);
+          setBufferedSeconds(ahead);
+          setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
+          if (
+            audibleSlotRef.current === slot &&
+            (ahead < EARLY_SWITCH_SECONDS || pendingSwitchRef.current)
+          ) {
+            failoverRef.current('low');
           }
         });
 
@@ -627,6 +842,7 @@ export default function App() {
 
           if (!data.fatal) {
             if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR && isPlayingRef.current) {
+              if (failoverRef.current('stall')) return;
               setStatus('stalled');
             }
             return;
@@ -755,13 +971,13 @@ export default function App() {
     const updateBuffer = (event: Event) => {
       const audio = event.currentTarget as HTMLAudioElement;
       if (audio !== audibleAudio()) return;
-      if (audio.buffered.length > 0) {
-        const bufferedEnd = audio.buffered.end(audio.buffered.length - 1);
-        const ahead = Math.max(0, bufferedEnd - audio.currentTime);
-        setBufferedSeconds(ahead);
-        setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
-      }
+      const ahead = bufferedAhead(audio);
+      setBufferedSeconds(ahead);
+      setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
       setCurrentTime(audio.currentTime);
+      if (ahead < EARLY_SWITCH_SECONDS || pendingSwitchRef.current) {
+        failoverRef.current('low');
+      }
     };
 
     const handlePlaying = (event: Event) => {
@@ -772,15 +988,15 @@ export default function App() {
     };
     const handleWaiting = (event: Event) => {
       if (event.currentTarget !== audibleAudio()) return;
-      if (isPlayingRef.current) {
-        setStatus('loading');
-      }
+      if (!isPlayingRef.current) return;
+      if (failoverRef.current('stall')) return;
+      setStatus('loading');
     };
     const handleStalled = (event: Event) => {
       if (event.currentTarget !== audibleAudio()) return;
-      if (isPlayingRef.current) {
-        setStatus('stalled');
-      }
+      if (!isPlayingRef.current) return;
+      if (failoverRef.current('stall')) return;
+      setStatus('stalled');
     };
     const handlePause = (event: Event) => {
       const audio = event.currentTarget as HTMLAudioElement;
@@ -828,12 +1044,30 @@ export default function App() {
     if (activeNode === node && status !== 'error') return;
 
     const shouldPlay = isPlaying || status === 'reconnecting' || status === 'error';
-    if (!tryPromoteWarm(node, shouldPlay, true)) {
-      loadStream(currentBroadcaster, node, shouldPlay);
+    if (tryPromoteWarm(node, shouldPlay, true)) {
+      setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
+    } else {
+      const url = getPlaybackUrl(currentBroadcaster, node);
+      const health = broadcasterStatus[currentBroadcaster.id];
+      const online = node === 'MAIN' ? health?.main === true : health?.backup === true;
+      const distinct = currentBroadcaster.streams.MAIN !== currentBroadcaster.streams.BACKUP;
+      if (distinct && online && standbyGaveUpRef.current !== url && (shouldPlay || status === 'playing')) {
+        pendingSwitchRef.current = { node, shouldPlay: true };
+        setErrorMessage(
+          node === 'MAIN'
+            ? 'Ana sunucu hazırlanıyor, yayın kesilmeden geçilecek...'
+            : 'Yedek sunucu hazırlanıyor, yayın kesilmeden geçilecek...'
+        );
+      } else {
+        pendingSwitchRef.current = null;
+        loadStream(currentBroadcaster, node, shouldPlay);
+        setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
+      }
     }
-    setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
     statusClearTimerRef.current = window.setTimeout(() => {
-      setErrorMessage((prev) => (prev?.startsWith('Manuel geçiş:') ? null : prev));
+      setErrorMessage((prev) =>
+        prev?.startsWith('Manuel geçiş:') || prev?.includes('hazırlanıyor') ? null : prev
+      );
     }, 3000);
   };
 
