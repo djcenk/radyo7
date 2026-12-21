@@ -232,12 +232,26 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
+  // Status playlists are probed once on load, then five more times a minute
+  // apart, then the timer is cleared. Offline Wowza URLs must not be polled
+  // forever. Playback uses HLS.js and is not driven by this timer.
   useEffect(() => {
-    fetchBroadcasterStatus(false);
-    const poll = window.setInterval(() => {
-      fetchBroadcasterStatus(false);
-    }, 10000);
-    return () => window.clearInterval(poll);
+    let cancelled = false;
+    const timers: number[] = [];
+
+    const run = () => {
+      if (!cancelled) void fetchBroadcasterStatus(false);
+    };
+
+    run();
+    for (let tick = 1; tick <= 5; tick += 1) {
+      timers.push(window.setTimeout(run, tick * 60_000));
+    }
+
+    return () => {
+      cancelled = true;
+      for (const timer of timers) window.clearTimeout(timer);
+    };
   }, [fetchBroadcasterStatus]);
 
   const loadStream = useCallback(
