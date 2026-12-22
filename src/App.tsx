@@ -62,102 +62,8 @@ function getPlaybackUrl(broadcaster: Broadcaster, node: NodeType): string {
   return `${APP_BASE_PATH}/api/stream/${encodeURIComponent(broadcaster.id)}/${node.toLowerCase()}/playlist.m3u8`;
 }
 
-type AudioSlot = 'A' | 'B';
-
-function otherSlot(slot: AudioSlot): AudioSlot {
-  return slot === 'A' ? 'B' : 'A';
-}
-
-function bufferedAhead(audio: HTMLAudioElement): number {
-  const t = audio.currentTime;
-  for (let i = 0; i < audio.buffered.length; i += 1) {
-    const start = audio.buffered.start(i);
-    const end = audio.buffered.end(i);
-    if (t >= start - 0.05 && t <= end) return Math.max(0, end - t);
-    if (start > t + 0.05) return 0;
-  }
-  return 0;
-}
-
-function positionIsBuffered(audio: HTMLAudioElement, time: number): boolean {
-  for (let i = 0; i < audio.buffered.length; i += 1) {
-    const start = audio.buffered.start(i);
-    const end = audio.buffered.end(i);
-    if (time >= start && time <= end - 0.15) return true;
-  }
-  return false;
-}
-
-const EARLY_SWITCH_SECONDS = 3;
-const STANDBY_READY_SECONDS = 2;
-const PROMOTE_COOLDOWN_MS = 4000;
-const EDGE_STARVE_SECONDS = 1;
-
-// Play behind the live edge so the forward buffer is not stuck at ~0.1s.
-// Count-based sync collapses when the playlist target duration is tiny.
-function liveHoldSeconds(bufferSec: number): number {
-  return Math.min(10, Math.max(6, Math.min(bufferSec, 10)));
-}
-
-function applyLiveHold(hls: Hls, bufferSec: number, standby: boolean, hold = liveHoldSeconds(bufferSec)) {
-  hls.config.maxBufferLength = bufferSec;
-  hls.config.maxMaxBufferLength = Math.max(bufferSec * 2, 60);
-  hls.config.liveSyncDuration = hold;
-  hls.config.liveMaxLatencyDuration = Math.max(bufferSec, hold + 4);
-  hls.config.backBufferLength = 90;
-  hls.config.liveDurationInfinity = true;
-  void standby;
-}
-
-function createPlayerHls(bufferSec: number, standby: boolean): Hls {
-  const hold = liveHoldSeconds(bufferSec);
-  return new Hls({
-    maxBufferLength: bufferSec,
-    maxMaxBufferLength: Math.max(bufferSec * 2, 60),
-    liveSyncDuration: hold,
-    liveMaxLatencyDuration: Math.max(bufferSec, hold + 4),
-    liveDurationInfinity: true,
-    backBufferLength: 90,
-    lowLatencyMode: false,
-    enableWorker: true,
-    highBufferWatchdogPeriod: 3,
-    maxBufferHole: 2.0,
-    nudgeOffset: 0.25,
-    nudgeMaxRetry: standby ? 4 : 15,
-    manifestLoadingMaxRetry: standby ? 0 : 2,
-    manifestLoadingRetryDelay: 500,
-    levelLoadingMaxRetry: standby ? 1 : 6,
-    levelLoadingRetryDelay: 1000,
-    fragLoadingMaxRetry: standby ? 2 : 8,
-    fragLoadingRetryDelay: 1000,
-  });
-}
-
-function applyHlsRole(hls: Hls, bufferSec: number, standby: boolean) {
-  applyLiveHold(hls, bufferSec, standby);
-}
-
-function holdPlayerOffLiveEdge(
-  audio: HTMLAudioElement,
-  hold: number,
-  minAhead = EDGE_STARVE_SECONDS
-): boolean {
-  if (bufferedAhead(audio) >= minAhead) return false;
-  if (audio.seekable.length === 0) return false;
-  const end = audio.seekable.end(audio.seekable.length - 1);
-  const target = Math.max(audio.seekable.start(0), end - hold);
-  if (audio.currentTime <= target + 0.75) return false;
-  if (!positionIsBuffered(audio, target)) return false;
-  try {
-    audio.currentTime = target;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function slotHasWarmAudio(audio: HTMLAudioElement): boolean {
-  return audio.readyState >= 2 && bufferedAhead(audio) >= STANDBY_READY_SECONDS;
+function clampLiveSyncCount(bufferSeconds: number): number {
+  return Math.min(Math.max(Math.round(bufferSeconds / 5), 1), 4);
 }
 
 // Playback uses the stream URL directly in the browser. The Coolify host often
@@ -204,22 +110,7 @@ async function probePlaylist(url: string): Promise<boolean> {
 
 export default function App() {
   const audioRef = useRef<HTMLAudioElement>(null);
-  const audioBRef = useRef<HTMLAudioElement>(null);
   const hlsRef = useRef<Hls | null>(null);
-  const hlsBRef = useRef<Hls | null>(null);
-  const audibleSlotRef = useRef<AudioSlot>('A');
-  const slotMetaRef = useRef<Record<AudioSlot, { url: string; node: NodeType } | null>>({
-    A: null,
-    B: null,
-  });
-  const standbyGaveUpRef = useRef<string | null>(null);
-  const lastPromoteAtRef = useRef(0);
-  const lastFragBufferedAtRef = useRef<Record<AudioSlot, number>>({ A: 0, B: 0 });
-  const lastMediaRecoverAtRef = useRef<Record<AudioSlot, number>>({ A: 0, B: 0 });
-  const pendingSwitchRef = useRef<{ node: NodeType; shouldPlay: boolean } | null>(null);
-  const failoverRef = useRef<(trigger: 'low' | 'stall') => boolean>(() => false);
-  const edgeStarveSinceRef = useRef<number | null>(null);
-  const lastEdgeNudgeAtRef = useRef(0);
   const playSessionIdRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const statusClearTimerRef = useRef<number | null>(null);
@@ -256,12 +147,6 @@ export default function App() {
 
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
-  const isMutedRef = useRef(isMuted);
-  isMutedRef.current = isMuted;
-  const volumeRef = useRef(volume);
-  volumeRef.current = volume;
-  const activeNodeRef = useRef(activeNode);
-  activeNodeRef.current = activeNode;
 
   const targetBufferRef = useRef(targetBuffer);
   targetBufferRef.current = targetBuffer;
@@ -280,67 +165,36 @@ export default function App() {
     }
   }, []);
 
-  const destroySlot = useCallback((slot: AudioSlot) => {
-    const hls = slot === 'A' ? hlsRef.current : hlsBRef.current;
-    if (hls) {
+  const teardownPlayer = useCallback(() => {
+    clearTimers();
+
+    if (hlsRef.current) {
       try {
-        hls.removeAllListeners();
-        hls.stopLoad();
-        hls.detachMedia();
-        hls.destroy();
+        hlsRef.current.stopLoad();
+        hlsRef.current.detachMedia();
+        hlsRef.current.destroy();
       } catch {
         // Ignore teardown errors
       }
-      if (slot === 'A') hlsRef.current = null;
-      else hlsBRef.current = null;
+      hlsRef.current = null;
     }
 
-    const audio = slot === 'A' ? audioRef.current : audioBRef.current;
+    const audio = audioRef.current;
     if (audio) {
       audio.pause();
-      audio.muted = true;
-      audio.volume = 0;
       audio.removeAttribute('src');
       audio.load();
     }
-    slotMetaRef.current[slot] = null;
-  }, []);
 
-  const teardownPlayer = useCallback(() => {
-    clearTimers();
-    destroySlot('A');
-    destroySlot('B');
-    audibleSlotRef.current = 'A';
     setBufferLevel(0);
     setBufferedSeconds(0);
     setCurrentTime(0);
-  }, [clearTimers, destroySlot]);
-
-  const audibleAudio = useCallback(() => {
-    return audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
-  }, []);
-
-  const applyOutputGain = useCallback(() => {
-    const audible = audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
-    const warm = audibleSlotRef.current === 'A' ? audioBRef.current : audioRef.current;
-    if (warm) {
-      warm.muted = true;
-      warm.volume = 0;
-    }
-    if (audible) {
-      const muted = isMutedRef.current || volumeRef.current === 0;
-      audible.muted = muted;
-      audible.volume = muted ? 0 : volumeRef.current;
-    }
-  }, []);
+  }, [clearTimers]);
 
   const broadcastersRef = useRef(broadcasters);
   broadcastersRef.current = broadcasters;
 
-  const [playerEpoch, setPlayerEpoch] = useState(0);
-
   const fetchBroadcasterStatus = useCallback(async (_force = false) => {
-    if (_force) standbyGaveUpRef.current = null;
     setIsRefreshingStatus(true);
     try {
       const list = broadcastersRef.current;
@@ -400,307 +254,6 @@ export default function App() {
     };
   }, [fetchBroadcasterStatus]);
 
-  // Muted standby player for the other redundancy node. Attaches only after a
-  // listener probe says that node is online, and a fatal error gives up so an
-  // offline playlist is not retried outside the status probe budget.
-  useEffect(() => {
-    const broadcaster = currentBroadcaster;
-    if (!broadcaster || broadcaster.streams.MAIN === broadcaster.streams.BACKUP) {
-      destroySlot(otherSlot(audibleSlotRef.current));
-      return;
-    }
-
-    const otherNode: NodeType = activeNode === 'MAIN' ? 'BACKUP' : 'MAIN';
-    const health = broadcasterStatus[broadcaster.id];
-    const otherOnline = otherNode === 'MAIN' ? health?.main === true : health?.backup === true;
-    const url = getPlaybackUrl(broadcaster, otherNode);
-    const warm = otherSlot(audibleSlotRef.current);
-    const warmMeta = slotMetaRef.current[warm];
-
-    if (!otherOnline || standbyGaveUpRef.current === url) {
-      if (warmMeta?.url === url) destroySlot(warm);
-      return;
-    }
-
-    const audio = warm === 'A' ? audioRef.current : audioBRef.current;
-
-    if (warmMeta?.url === url) {
-      if (audio) {
-        audio.muted = true;
-        audio.volume = 0;
-        if (audio.paused) void audio.play().catch(() => {});
-      }
-      return;
-    }
-
-    destroySlot(warm);
-    if (!audio) return;
-
-    audio.muted = true;
-    audio.volume = 0;
-    slotMetaRef.current[warm] = { url, node: otherNode };
-    const giveUp = () => {
-      standbyGaveUpRef.current = url;
-      destroySlot(warm);
-    };
-
-    if (Hls.isSupported()) {
-      const hls = createPlayerHls(targetBufferRef.current, true);
-      if (warm === 'A') hlsRef.current = hls;
-      else hlsBRef.current = hls;
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (slotMetaRef.current[warm]?.url !== url) return;
-        audio.muted = true;
-        audio.volume = 0;
-        void audio.play().catch(() => {});
-      });
-      hls.on(Hls.Events.FRAG_BUFFERED, () => {
-        if (slotMetaRef.current[warm]?.url !== url) return;
-        lastFragBufferedAtRef.current[warm] = Date.now();
-        holdPlayerOffLiveEdge(audio, liveHoldSeconds(targetBufferRef.current), STANDBY_READY_SECONDS);
-        failoverRef.current('low');
-      });
-      hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (!data.fatal) return;
-        giveUp();
-      });
-      hls.loadSource(url);
-      hls.attachMedia(audio);
-      return;
-    }
-
-    if (audio.canPlayType('application/vnd.apple.mpegurl')) {
-      audio.src = url;
-      const onReady = () => {
-        audio.muted = true;
-        audio.volume = 0;
-        void audio.play().catch(() => {});
-      };
-      const onError = () => giveUp();
-      audio.addEventListener('canplay', onReady, { once: true });
-      audio.addEventListener('error', onError, { once: true });
-    }
-  }, [activeNode, broadcasterStatus, currentBroadcaster, destroySlot, playerEpoch]);
-
-  const tryPromoteWarm = useCallback(
-    (node: NodeType, shouldPlay: boolean, keepPrevious: boolean) => {
-      const broadcaster = currentBroadcasterRef.current;
-      if (!broadcaster) return false;
-      const warm = otherSlot(audibleSlotRef.current);
-      const meta = slotMetaRef.current[warm];
-      const audio = warm === 'A' ? audioRef.current : audioBRef.current;
-      if (!meta || meta.node !== node || !audio) return false;
-      if (meta.url !== getPlaybackUrl(broadcaster, node)) return false;
-
-      const bufferSec = targetBufferRef.current;
-      holdPlayerOffLiveEdge(audio, liveHoldSeconds(bufferSec), STANDBY_READY_SECONDS);
-      if (!slotHasWarmAudio(audio)) return false;
-
-      const previous = audibleSlotRef.current;
-      const previousAudio = previous === 'A' ? audioRef.current : audioBRef.current;
-      const previousHls = previous === 'A' ? hlsRef.current : hlsBRef.current;
-
-      // Start the warm player before the audible one is muted or stopped.
-      if (shouldPlay && audio.paused) {
-        void audio.play().catch(() => {});
-      }
-      if (shouldPlay && audio.paused && audio.readyState < 2) return false;
-
-      if (previousHls) previousHls.removeAllListeners();
-
-      audibleSlotRef.current = warm;
-      lastPromoteAtRef.current = Date.now();
-      pendingSwitchRef.current = null;
-      setActiveNode(node);
-      applyOutputGain();
-
-      const promotedHlsEarly = warm === 'A' ? hlsRef.current : hlsBRef.current;
-      if (promotedHlsEarly) applyHlsRole(promotedHlsEarly, bufferSec, false);
-      if (previousHls) applyHlsRole(previousHls, bufferSec, true);
-
-      if (shouldPlay) {
-        audio
-          .play()
-          .then(() => {
-            setIsPlaying(true);
-            setStatus('playing');
-            setErrorMessage(null);
-          })
-          .catch(() => {
-            setIsPlaying(false);
-            setStatus('idle');
-          });
-      }
-
-      const promotedHls = warm === 'A' ? hlsRef.current : hlsBRef.current;
-      if (promotedHls) {
-        promotedHls.removeAllListeners();
-        promotedHls.on(Hls.Events.FRAG_BUFFERED, () => {
-          lastFragBufferedAtRef.current[warm] = Date.now();
-        });
-        promotedHls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (!data.fatal) return;
-          if (activeNodeRef.current !== node) return;
-          const current = currentBroadcasterRef.current;
-          if (!current) return;
-          const back: NodeType = node === 'MAIN' ? 'BACKUP' : 'MAIN';
-          standbyGaveUpRef.current = getPlaybackUrl(current, node);
-          if (
-            current.streams.MAIN !== current.streams.BACKUP &&
-            tryPromoteRef.current(back, shouldPlay, false)
-          ) {
-            setErrorMessage(
-              `${current.name} bağlantısı koptu. Diğer sunucuya geçiliyor...`
-            );
-            return;
-          }
-          loadStreamRef.current(current, back, shouldPlay);
-        });
-      }
-
-      if (!keepPrevious) {
-        const failedUrl = slotMetaRef.current[previous]?.url;
-        if (failedUrl) standbyGaveUpRef.current = failedUrl;
-        destroySlot(previous);
-      } else if (previousAudio) {
-        previousAudio.muted = true;
-        previousAudio.volume = 0;
-        if (previousAudio.paused) void previousAudio.play().catch(() => {});
-        if (previousHls) {
-          const prevUrl = slotMetaRef.current[previous]?.url;
-          previousHls.on(Hls.Events.ERROR, (_evt, data) => {
-            if (!data.fatal) return;
-            if (prevUrl) standbyGaveUpRef.current = prevUrl;
-            destroySlot(previous);
-          });
-          previousHls.on(Hls.Events.FRAG_BUFFERED, () => {
-            lastFragBufferedAtRef.current[previous] = Date.now();
-            failoverRef.current('low');
-          });
-        }
-      }
-
-      return true;
-    },
-    [applyOutputGain, destroySlot]
-  );
-
-  const tryPromoteRef = useRef(tryPromoteWarm);
-  tryPromoteRef.current = tryPromoteWarm;
-
-  const considerFailover = useCallback(
-    (trigger: 'low' | 'stall') => {
-      const pending = pendingSwitchRef.current;
-      const broadcaster = currentBroadcasterRef.current;
-      if (!broadcaster || broadcaster.streams.MAIN === broadcaster.streams.BACKUP) return false;
-      if (!pending && !isPlayingRef.current) return false;
-      if (!pending && Date.now() - lastPromoteAtRef.current < PROMOTE_COOLDOWN_MS) return false;
-
-      const audible = audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
-      if (!audible) return false;
-      const ahead = bufferedAhead(audible);
-      const node: NodeType = pending?.node ?? (activeNodeRef.current === 'MAIN' ? 'BACKUP' : 'MAIN');
-      const warm = otherSlot(audibleSlotRef.current);
-      const warmAudio = warm === 'A' ? audioRef.current : audioBRef.current;
-      if (warmAudio) {
-        holdPlayerOffLiveEdge(warmAudio, liveHoldSeconds(targetBufferRef.current), STANDBY_READY_SECONDS);
-        if (warmAudio.paused) void warmAudio.play().catch(() => {});
-      }
-
-      if (!pending) {
-        const starving = ahead < EARLY_SWITCH_SECONDS;
-        if (trigger === 'low' && !starving) return false;
-      }
-
-      const switched = tryPromoteWarm(node, pending?.shouldPlay ?? true, true);
-      if (!switched) return false;
-      if (!pending) {
-        setErrorMessage(
-          node === 'BACKUP'
-            ? `${broadcaster.name} ara belleği azaldı. Yedek sunucuya geçiliyor...`
-            : `${broadcaster.name} ara belleği azaldı. Ana sunucuya geçiliyor...`
-        );
-      } else {
-        setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
-      }
-      return true;
-    },
-    [tryPromoteWarm]
-  );
-  failoverRef.current = considerFailover;
-
-  const nudgeSlotOffLiveEdge = useCallback((slot: AudioSlot, requireStarveDelay: boolean) => {
-    const audio = slot === 'A' ? audioRef.current : audioBRef.current;
-    const hls = slot === 'A' ? hlsRef.current : hlsBRef.current;
-    if (!audio || !hls || audio.paused) return;
-    const ahead = bufferedAhead(audio);
-    const dataArriving = audio.readyState >= 2 && audio.networkState !== HTMLMediaElement.NETWORK_NO_SOURCE;
-    if (ahead >= EDGE_STARVE_SECONDS || !dataArriving) {
-      if (slot === audibleSlotRef.current && ahead >= EDGE_STARVE_SECONDS) {
-        edgeStarveSinceRef.current = null;
-      }
-      return;
-    }
-    const now = Date.now();
-    if (requireStarveDelay) {
-      if (edgeStarveSinceRef.current == null) {
-        edgeStarveSinceRef.current = now;
-        return;
-      }
-      if (now - edgeStarveSinceRef.current < 2500) return;
-      if (now - lastEdgeNudgeAtRef.current < 8000) return;
-    }
-
-    const bufferSec = targetBufferRef.current;
-    const hold = Math.min(10, Math.max(liveHoldSeconds(bufferSec), 8));
-    applyLiveHold(hls, bufferSec, slot !== audibleSlotRef.current, hold);
-    if (requireStarveDelay) lastEdgeNudgeAtRef.current = now;
-    holdPlayerOffLiveEdge(audio, hold);
-  }, []);
-
-  const nudgeActiveOffLiveEdge = useCallback(() => {
-    if (!isPlayingRef.current) return;
-    nudgeSlotOffLiveEdge(audibleSlotRef.current, true);
-    nudgeSlotOffLiveEdge(otherSlot(audibleSlotRef.current), false);
-    for (const slot of ['A', 'B'] as AudioSlot[]) {
-      const hls = slot === 'A' ? hlsRef.current : hlsBRef.current;
-      const audio = slot === 'A' ? audioRef.current : audioBRef.current;
-      if (!hls || !audio || audio.paused) continue;
-      const lastFrag = lastFragBufferedAtRef.current[slot];
-      if (!lastFrag || Date.now() - lastFrag < 12000) continue;
-      if (Date.now() - lastMediaRecoverAtRef.current[slot] < 15000) continue;
-      lastMediaRecoverAtRef.current[slot] = Date.now();
-      try {
-        hls.recoverMediaError();
-        hls.startLoad();
-      } catch {
-        // Ignore recover races while the instance is tearing down.
-      }
-    }
-  }, [nudgeSlotOffLiveEdge]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      const audio = audibleSlotRef.current === 'A' ? audioRef.current : audioBRef.current;
-      if (!audio || audio.paused) return;
-      const ahead = bufferedAhead(audio);
-      if (ahead < EARLY_SWITCH_SECONDS || pendingSwitchRef.current) {
-        failoverRef.current(ahead < 0.4 ? 'stall' : 'low');
-      }
-      nudgeActiveOffLiveEdge();
-    }, 400);
-    return () => window.clearInterval(timer);
-  }, [nudgeActiveOffLiveEdge]);
-  const loadStreamRef = useRef<
-    (
-      broadcaster: Broadcaster,
-      node: NodeType,
-      shouldPlay: boolean,
-      existingSessionId?: number,
-      reconnectAttempt?: number
-    ) => void
-  >(() => {});
-
   const loadStream = useCallback(
     (
       broadcaster: Broadcaster,
@@ -709,18 +262,12 @@ export default function App() {
       existingSessionId?: number,
       reconnectAttempt = 0
     ) => {
-      const sessionId = existingSessionId ?? ++playSessionIdRef.current;
-      if (existingSessionId === undefined) {
-        pendingSwitchRef.current = null;
-        teardownPlayer();
-        setPlayerEpoch((n) => n + 1);
-      } else {
-        destroySlot(audibleSlotRef.current);
-      }
-      audibleSlotRef.current = existingSessionId === undefined ? 'A' : audibleSlotRef.current;
-      const slot = audibleSlotRef.current;
-      const audio = slot === 'A' ? audioRef.current : audioBRef.current;
+      const audio = audioRef.current;
       if (!audio) return;
+
+      const sessionId = existingSessionId ?? ++playSessionIdRef.current;
+
+      teardownPlayer();
 
       setActiveNode(node);
       setStatus(reconnectAttempt > 0 ? 'reconnecting' : shouldPlay ? 'loading' : 'idle');
@@ -738,19 +285,8 @@ export default function App() {
         handledFailure = true;
 
         const hasDistinctBackup = broadcaster.streams.BACKUP !== broadcaster.streams.MAIN;
-        const otherNode: NodeType = node === 'MAIN' ? 'BACKUP' : 'MAIN';
-
-        if (hasDistinctBackup && tryPromoteWarm(otherNode, shouldPlay, false)) {
-          setErrorMessage(
-            node === 'MAIN'
-              ? `${broadcaster.name} ana sunucu yanıt vermedi. Yedek sunucuya geçiliyor...`
-              : `${broadcaster.name} yedek sunucu yanıt vermedi. Ana sunucuya geçiliyor...`
-          );
-          return;
-        }
 
         if (node === 'MAIN' && hasDistinctBackup) {
-          standbyGaveUpRef.current = getPlaybackUrl(broadcaster, 'MAIN');
           setErrorMessage(`${broadcaster.name} ana sunucu yanıt vermedi. Yedek sunucuya geçiliyor...`);
           loadStream(broadcaster, 'BACKUP', shouldPlay, sessionId, reconnectAttempt);
           return;
@@ -780,18 +316,34 @@ export default function App() {
         fetchBroadcasterStatus(true);
       };
 
-      slotMetaRef.current[slot] = { url: streamUrl, node };
-
       if (Hls.isSupported()) {
-        const hls = createPlayerHls(bufferSec, false);
-        if (slot === 'A') hlsRef.current = hls;
-        else hlsBRef.current = hls;
+        const hls = new Hls({
+          maxBufferLength: bufferSec,
+          maxMaxBufferLength: Math.max(bufferSec * 2, 60),
+          liveSyncDurationCount: clampLiveSyncCount(bufferSec),
+          liveMaxLatencyDurationCount: 7,
+          backBufferLength: 60,
+          lowLatencyMode: false,
+          enableWorker: true,
+          highBufferWatchdogPeriod: 3,
+          maxBufferHole: 2.0,
+          nudgeOffset: 0.25,
+          nudgeMaxRetry: 15,
+          manifestLoadingMaxRetry: 2,
+          manifestLoadingRetryDelay: 500,
+          levelLoadingMaxRetry: 6,
+          levelLoadingRetryDelay: 1000,
+          fragLoadingMaxRetry: 8,
+          fragLoadingRetryDelay: 1000,
+        });
+
+        hlsRef.current = hls;
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (sessionId !== playSessionIdRef.current) return;
           setErrorMessage(null);
           if (shouldPlay) {
-            applyOutputGain();
+            audio.volume = isMuted ? 0 : volume;
             audio
               .play()
               .then(() => {
@@ -816,15 +368,11 @@ export default function App() {
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           if (sessionId !== playSessionIdRef.current) return;
-          lastFragBufferedAtRef.current[slot] = Date.now();
-          const ahead = bufferedAhead(audio);
-          setBufferedSeconds(ahead);
-          setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
-          if (
-            audibleSlotRef.current === slot &&
-            (ahead < EARLY_SWITCH_SECONDS || pendingSwitchRef.current)
-          ) {
-            failoverRef.current('low');
+          if (audio.buffered.length > 0) {
+            const bufferedEnd = audio.buffered.end(audio.buffered.length - 1);
+            const ahead = Math.max(0, bufferedEnd - audio.currentTime);
+            setBufferedSeconds(ahead);
+            setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
           }
         });
 
@@ -846,7 +394,6 @@ export default function App() {
 
           if (!data.fatal) {
             if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR && isPlayingRef.current) {
-              if (failoverRef.current('stall')) return;
               setStatus('stalled');
             }
             return;
@@ -878,7 +425,6 @@ export default function App() {
         hls.attachMedia(audio);
       } else if (audio.canPlayType('application/vnd.apple.mpegurl')) {
         audio.src = streamUrl;
-        applyOutputGain();
         const onCanPlay = () => {
           if (sessionId !== playSessionIdRef.current) return;
           if (shouldPlay) {
@@ -910,9 +456,8 @@ export default function App() {
         setErrorMessage('Tarayıcınız HLS canlı yayın akışını desteklemiyor.');
       }
     },
-    [applyOutputGain, destroySlot, fetchBroadcasterStatus, teardownPlayer, tryPromoteWarm]
+    [fetchBroadcasterStatus, isMuted, teardownPlayer, volume]
   );
-  loadStreamRef.current = loadStream;
 
   // Load persisted broadcasters from backend on mount
   useEffect(() => {
@@ -955,83 +500,63 @@ export default function App() {
       // Ignore storage errors
     }
 
-    const audibleHls = audibleSlotRef.current === 'A' ? hlsRef.current : hlsBRef.current;
-    if (audibleHls) {
-      applyLiveHold(audibleHls, targetBuffer, false);
-    }
-    const warmHls = audibleSlotRef.current === 'A' ? hlsBRef.current : hlsRef.current;
-    if (warmHls) {
-      applyLiveHold(warmHls, targetBuffer, true);
+    if (hlsRef.current) {
+      hlsRef.current.config.maxBufferLength = targetBuffer;
+      hlsRef.current.config.maxMaxBufferLength = Math.max(targetBuffer * 2, 60);
+      hlsRef.current.config.liveSyncDurationCount = clampLiveSyncCount(targetBuffer);
     }
   }, [targetBuffer]);
 
   useEffect(() => {
-    applyOutputGain();
-  }, [applyOutputGain, isMuted, volume, activeNode]);
+    const audio = audioRef.current;
+    if (!audio) return;
 
-  useEffect(() => {
-    const elements = [audioRef.current, audioBRef.current].filter(
-      (el): el is HTMLAudioElement => el !== null
-    );
-
-    const updateBuffer = (event: Event) => {
-      const audio = event.currentTarget as HTMLAudioElement;
-      if (audio !== audibleAudio()) return;
-      const ahead = bufferedAhead(audio);
-      setBufferedSeconds(ahead);
-      setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
-      setCurrentTime(audio.currentTime);
-      if (ahead < EARLY_SWITCH_SECONDS || pendingSwitchRef.current) {
-        failoverRef.current('low');
+    const updateBuffer = () => {
+      if (audio.buffered.length > 0) {
+        const bufferedEnd = audio.buffered.end(audio.buffered.length - 1);
+        const ahead = Math.max(0, bufferedEnd - audio.currentTime);
+        setBufferedSeconds(ahead);
+        setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
       }
+      setCurrentTime(audio.currentTime);
     };
 
-    const handlePlaying = (event: Event) => {
-      if (event.currentTarget !== audibleAudio()) return;
+    const handlePlaying = () => {
       setStatus('playing');
       setIsPlaying(true);
       setErrorMessage(null);
     };
-    const handleWaiting = (event: Event) => {
-      if (event.currentTarget !== audibleAudio()) return;
-      if (!isPlayingRef.current) return;
-      if (failoverRef.current('stall')) return;
-      setStatus('loading');
+    const handleWaiting = () => {
+      if (isPlayingRef.current) {
+        setStatus('loading');
+      }
     };
-    const handleStalled = (event: Event) => {
-      if (event.currentTarget !== audibleAudio()) return;
-      if (!isPlayingRef.current) return;
-      if (failoverRef.current('stall')) return;
-      setStatus('stalled');
+    const handleStalled = () => {
+      if (isPlayingRef.current) {
+        setStatus('stalled');
+      }
     };
-    const handlePause = (event: Event) => {
-      const audio = event.currentTarget as HTMLAudioElement;
-      if (audio !== audibleAudio()) return;
-      const hls = audibleSlotRef.current === 'A' ? hlsRef.current : hlsBRef.current;
-      if (audio.getAttribute('src') || hls) {
+    const handlePause = () => {
+      if (audio.src || hlsRef.current) {
         setIsPlaying(false);
         setStatus((prev) => (prev === 'error' || prev === 'reconnecting' ? prev : 'idle'));
       }
     };
 
-    for (const audio of elements) {
-      audio.addEventListener('timeupdate', updateBuffer);
-      audio.addEventListener('playing', handlePlaying);
-      audio.addEventListener('waiting', handleWaiting);
-      audio.addEventListener('stalled', handleStalled);
-      audio.addEventListener('pause', handlePause);
-    }
+    audio.addEventListener('timeupdate', updateBuffer);
+    audio.addEventListener('playing', handlePlaying);
+    audio.addEventListener('waiting', handleWaiting);
+    audio.addEventListener('stalled', handleStalled);
+    audio.addEventListener('pause', handlePause);
 
     return () => {
-      for (const audio of elements) {
-        audio.removeEventListener('timeupdate', updateBuffer);
-        audio.removeEventListener('playing', handlePlaying);
-        audio.removeEventListener('waiting', handleWaiting);
-        audio.removeEventListener('stalled', handleStalled);
-        audio.removeEventListener('pause', handlePause);
-      }
+      audio.removeEventListener('timeupdate', updateBuffer);
+      audio.removeEventListener('playing', handlePlaying);
+      audio.removeEventListener('waiting', handleWaiting);
+      audio.removeEventListener('stalled', handleStalled);
+      audio.removeEventListener('pause', handlePause);
     };
-  }, [audibleAudio]);
+  }, []);
 
   const switchBroadcaster = (broadcaster: Broadcaster) => {
     const isSame = currentBroadcaster?.id === broadcaster.id;
@@ -1050,42 +575,15 @@ export default function App() {
     if (activeNode === node && status !== 'error') return;
 
     const shouldPlay = isPlaying || status === 'reconnecting' || status === 'error';
-    if (tryPromoteWarm(node, shouldPlay, true)) {
-      setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
-    } else {
-      const url = getPlaybackUrl(currentBroadcaster, node);
-      const health = broadcasterStatus[currentBroadcaster.id];
-      const online = node === 'MAIN' ? health?.main === true : health?.backup === true;
-      const distinct = currentBroadcaster.streams.MAIN !== currentBroadcaster.streams.BACKUP;
-      if (distinct && (online || health === undefined) && standbyGaveUpRef.current !== url && (shouldPlay || status === 'playing')) {
-        pendingSwitchRef.current = { node, shouldPlay: true };
-        setErrorMessage(
-          node === 'MAIN'
-            ? 'Ana sunucu hazırlanıyor, yayın kesilmeden geçilecek...'
-            : 'Yedek sunucu hazırlanıyor, yayın kesilmeden geçilecek...'
-        );
-      } else if (!shouldPlay && status !== 'playing') {
-        pendingSwitchRef.current = null;
-        loadStream(currentBroadcaster, node, shouldPlay);
-        setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
-      } else {
-        pendingSwitchRef.current = { node, shouldPlay: true };
-        setErrorMessage(
-          node === 'MAIN'
-            ? 'Ana sunucu hazırlanıyor, yayın kesilmeden geçilecek...'
-            : 'Yedek sunucu hazırlanıyor, yayın kesilmeden geçilecek...'
-        );
-      }
-    }
+    loadStream(currentBroadcaster, node, shouldPlay);
+    setErrorMessage(`Manuel geçiş: ${node === 'MAIN' ? 'Ana Sunucu' : 'Yedek Sunucu'}`);
     statusClearTimerRef.current = window.setTimeout(() => {
-      setErrorMessage((prev) =>
-        prev?.startsWith('Manuel geçiş:') || prev?.includes('hazırlanıyor') ? null : prev
-      );
+      setErrorMessage((prev) => (prev?.startsWith('Manuel geçiş:') ? null : prev));
     }, 3000);
   };
 
   const togglePlay = () => {
-    const audio = audibleAudio();
+    const audio = audioRef.current;
     if (!audio || !currentBroadcaster) return;
 
     if (isPlaying || status === 'loading' || status === 'reconnecting') {
@@ -1097,17 +595,13 @@ export default function App() {
       return;
     }
 
-    const audibleHls = audibleSlotRef.current === 'A' ? hlsRef.current : hlsBRef.current;
-    if (!audibleHls || status === 'error') {
+    if (!hlsRef.current || status === 'error') {
       setErrorMessage(null);
       loadStream(currentBroadcaster, activeNode, true);
       return;
     }
 
-    applyOutputGain();
-    const warm = otherSlot(audibleSlotRef.current);
-    const warmAudio = warm === 'A' ? audioRef.current : audioBRef.current;
-    if (warmAudio?.paused) void warmAudio.play().catch(() => {});
+    audio.volume = isMuted ? 0 : volume;
     setStatus('loading');
     audio
       .play()
@@ -1494,9 +988,8 @@ export default function App() {
               <button
                 onClick={() => {
                   const nextMuted = !isMuted;
-                  isMutedRef.current = nextMuted;
+                  if (audioRef.current) audioRef.current.muted = nextMuted;
                   setIsMuted(nextMuted);
-                  applyOutputGain();
                 }}
                 className={`w-12 h-12 rounded-full flex items-center justify-center border border-slate-700 transition-colors ${
                   isMuted
@@ -1550,11 +1043,12 @@ export default function App() {
                   value={isMuted ? 0 : volume}
                   onChange={(e) => {
                     const v = parseFloat(e.target.value);
-                    volumeRef.current = v;
-                    isMutedRef.current = v === 0;
                     setVolume(v);
+                    if (audioRef.current) {
+                      audioRef.current.volume = v;
+                      audioRef.current.muted = v === 0;
+                    }
                     setIsMuted(v === 0);
-                    applyOutputGain();
                   }}
                   className="flex-1 h-1.5 bg-slate-800 rounded-full appearance-none cursor-pointer accent-red-500"
                 />
@@ -1993,7 +1487,6 @@ export default function App() {
       </AnimatePresence>
 
       <audio ref={audioRef} className="hidden" aria-hidden="true" />
-      <audio ref={audioBRef} className="hidden" muted aria-hidden="true" />
     </div>
   );
 }
