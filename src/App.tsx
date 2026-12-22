@@ -214,6 +214,8 @@ export default function App() {
   });
   const standbyGaveUpRef = useRef<string | null>(null);
   const lastPromoteAtRef = useRef(0);
+  const lastFragBufferedAtRef = useRef<Record<AudioSlot, number>>({ A: 0, B: 0 });
+  const lastMediaRecoverAtRef = useRef<Record<AudioSlot, number>>({ A: 0, B: 0 });
   const pendingSwitchRef = useRef<{ node: NodeType; shouldPlay: boolean } | null>(null);
   const failoverRef = useRef<(trigger: 'low' | 'stall') => boolean>(() => false);
   const edgeStarveSinceRef = useRef<number | null>(null);
@@ -454,6 +456,7 @@ export default function App() {
       });
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         if (slotMetaRef.current[warm]?.url !== url) return;
+        lastFragBufferedAtRef.current[warm] = Date.now();
         holdPlayerOffLiveEdge(audio, liveHoldSeconds(targetBufferRef.current), STANDBY_READY_SECONDS);
         failoverRef.current('low');
       });
@@ -532,6 +535,9 @@ export default function App() {
       const promotedHls = warm === 'A' ? hlsRef.current : hlsBRef.current;
       if (promotedHls) {
         promotedHls.removeAllListeners();
+        promotedHls.on(Hls.Events.FRAG_BUFFERED, () => {
+          lastFragBufferedAtRef.current[warm] = Date.now();
+        });
         promotedHls.on(Hls.Events.ERROR, (_evt, data) => {
           if (!data.fatal) return;
           if (activeNodeRef.current !== node) return;
@@ -568,6 +574,7 @@ export default function App() {
             destroySlot(previous);
           });
           previousHls.on(Hls.Events.FRAG_BUFFERED, () => {
+            lastFragBufferedAtRef.current[previous] = Date.now();
             failoverRef.current('low');
           });
         }
@@ -649,19 +656,27 @@ export default function App() {
     applyLiveHold(hls, bufferSec, slot !== audibleSlotRef.current, hold);
     if (requireStarveDelay) lastEdgeNudgeAtRef.current = now;
     holdPlayerOffLiveEdge(audio, hold);
-    if (ahead < 1) {
-      try {
-        hls.startLoad();
-      } catch {
-        // Ignore startLoad races while the instance is tearing down.
-      }
-    }
   }, []);
 
   const nudgeActiveOffLiveEdge = useCallback(() => {
     if (!isPlayingRef.current) return;
     nudgeSlotOffLiveEdge(audibleSlotRef.current, true);
     nudgeSlotOffLiveEdge(otherSlot(audibleSlotRef.current), false);
+    for (const slot of ['A', 'B'] as AudioSlot[]) {
+      const hls = slot === 'A' ? hlsRef.current : hlsBRef.current;
+      const audio = slot === 'A' ? audioRef.current : audioBRef.current;
+      if (!hls || !audio || audio.paused) continue;
+      const lastFrag = lastFragBufferedAtRef.current[slot];
+      if (!lastFrag || Date.now() - lastFrag < 12000) continue;
+      if (Date.now() - lastMediaRecoverAtRef.current[slot] < 15000) continue;
+      lastMediaRecoverAtRef.current[slot] = Date.now();
+      try {
+        hls.recoverMediaError();
+        hls.startLoad();
+      } catch {
+        // Ignore recover races while the instance is tearing down.
+      }
+    }
   }, [nudgeSlotOffLiveEdge]);
 
   useEffect(() => {
@@ -801,6 +816,7 @@ export default function App() {
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           if (sessionId !== playSessionIdRef.current) return;
+          lastFragBufferedAtRef.current[slot] = Date.now();
           const ahead = bufferedAhead(audio);
           setBufferedSeconds(ahead);
           setBufferLevel(Math.min((ahead / targetBufferRef.current) * 100, 100));
